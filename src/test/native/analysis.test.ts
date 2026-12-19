@@ -936,6 +936,28 @@ describe('service facade', () => {
         );
         assert.ok(/\[sales_scalars\]/i.test(script));
     });
+
+    it('gives colliding derived table names their own tables and skips colliding explicit names', async () => {
+        const service = new NativeAnalysisService(REPO_ROOT);
+        const csv = await analyze('data sample/csv/sales_scalars.csv');
+        const tsv = await analyze('data sample/csv/sales_scalars.tsv');
+        const derived = service.generateMultiFileScript({
+            entries: [{ metadata: csv }, { metadata: tsv }],
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(derived, /CREATE TABLE \[dbo\]\.\[sales_scalars\]/);
+        assert.match(derived, /CREATE TABLE \[dbo\]\.\[sales_scalars_2\]/);
+
+        const explicit = service.generateMultiFileScript({
+            entries: [
+                { metadata: csv, tableName: 'Same' },
+                { metadata: tsv, tableName: 'same', label: 'second.tsv' },
+            ],
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.equal((explicit.match(/CREATE TABLE \[dbo\]\.\[Same\]/gi) ?? []).length, 1);
+        assert.match(explicit, /-- Skipped second\.tsv: its table name is already used/);
+    });
 });
 
 describe('UTF-16 without a byte order mark', () => {

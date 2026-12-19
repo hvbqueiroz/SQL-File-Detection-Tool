@@ -1,0 +1,241 @@
+/**
+ * Helpers shared by every multi-file export path (the UI's "Export All" and
+ * {@link NativeAnalysisService.generateMultiFileScript}).
+ *
+ * Concatenating per-file complete scripts has two failure modes that a plain
+ * name-based dedup hides:
+ *
+ *   * two files can resolve to the same destination table (`north/sales.csv`
+ *     and `south/sales.csv` both default to `[dbo].[sales]`), so the guarded
+ *     CREATE silently keeps the first and both loads land in one table;
+ *   * two files can declare a same-named prerequisite (credential, data source
+ *     or file format) with different definitions. Only the first is created,
+ *     so every statement of the later file would run against the wrong one.
+ */
+
+import { cleanIdentifier, splitGoBatches, sqlComment } from './escaping';
+import { deduplicateSharedPrerequisites } from './generator';
+
+/** SQL Server's `sysname` limit. */
+export const MAX_SQL_IDENTIFIER_LENGTH = 128;
+
+/** The generator names a file's external table `ext_<table>`. */
+const EXTERNAL_TABLE_PREFIX = 'ext_';
+
+/** Longest regular table name whose external table still fits in `sysname`. */
+const MAX_EXPORT_TABLE_NAME_LENGTH = MAX_SQL_IDENTIFIER_LENGTH - EXTERNAL_TABLE_PREFIX.length;
+
+// ---------------------------------------------------------------------------
+// Destination table names
+// ---------------------------------------------------------------------------
+
+/** The table name inputs for one file in a multi-file export. */
+export interface ExportTableRequest {
+    readonly schemaName: string;
+    /** The name derived from the file name when nothing explicit was set. */
+    readonly derivedName: string;
+    /** A name the user chose explicitly, or null to use the derived one. */
+    readonly explicitName?: string | null;
+    /** The file's directory relative to the export root, `/`-separated. */
+    readonly relativeDirectory?: string;
+}
+
+export type ExportTableAssignment =
+    | { readonly tableName: string; readonly renamed: boolean; readonly conflictWith: null }
+    | { readonly tableName: null; readonly renamed: false; readonly conflictWith: number };
+
+function fitName(base: string, suffix = ''): string {
+    return `${base.slice(0, Math.max(1, MAX_EXPORT_TABLE_NAME_LENGTH - suffix.length))}${suffix}`;
+}
+
+/**
+ * Give every file in an export its own destination table.
+ *
+ * Explicit names are honoured as typed (after the generator's own cleaning).
+ * A later explicit name that collides with an earlier one cannot be renamed
+ * behind the user's back, so it is reported through `conflictWith` (the index
+ * of the earlier file) and the caller must skip that file. Derived names are
+ * disambiguated deterministically: files sharing a derived name are prefixed
+ * with their relative directory, and a numeric suffix settles anything left.
+ * Names compare case-insensitively, matching SQL Server's default collation,
+ * and each file also reserves its `ext_<table>` external table name.
+ */
+export function assignExportTableNames(
+    requests: readonly ExportTableRequest[],
+): ExportTableAssignment[] {
+    const owners = new Map<string, number>();
+    const keysFor = (schema: string, name: string): string[] => {
+        const scope = schema.toUpperCase();
+        return [name, `${EXTERNAL_TABLE_PREFIX}${name}`].map((value) => `${scope}|${value.toUpperCase()}`);
+    };
+    const ownerOf = (schema: string, name: string): number | undefined =>
+        keysFor(schema, name).map((key) => owners.get(key)).find((owner) => owner !== undefined);
+    const claim = (schema: string, name: string, index: number): void =>
+        keysFor(schema, name).forEach((key) => owners.set(key, index));
+
+    const assignments: Array<ExportTableAssignment | undefined> = requests.map(() => undefined);
+    requests.forEach((request, index) => {
+        if (!request.explicitName) {
+            return;
+        }
+        const name = cleanIdentifier(request.explicitName);
+        const owner = ownerOf(request.schemaName, name);
+        if (owner !== undefined) {
+            assignments[index] = { tableName: null, renamed: false, conflictWith: owner };
+            return;
+        }
+        claim(request.schemaName, name, index);
+        assignments[index] = { tableName: name, renamed: false, conflictWith: null };
+    });
+
+    const groupSizes = new Map<string, number>();
+    const groupKey = (request: ExportTableRequest): string =>
+        `${request.schemaName.toUpperCase()}|${cleanIdentifier(request.derivedName).toUpperCase()}`;
+    requests.forEach((request) => {
+        if (!request.explicitName) {
+            groupSizes.set(groupKey(request), (groupSizes.get(groupKey(request)) ?? 0) + 1);
+        }
+    });
+
+    requests.forEach((request, index) => {
+        if (request.explicitName) {
+            return;
+        }
+        const derived = fitName(cleanIdentifier(request.derivedName));
+        const directory = (request.relativeDirectory ?? '')
+            .split(/[\\/]+/)
+            .filter((segment) => segment !== '' && segment !== '.')
+            .join('_');
+        const prefixed = directory
+            ? fitName(cleanIdentifier(`${directory}_${derived}`))
+            : null;
+        const candidates = (groupSizes.get(groupKey(request)) ?? 0) > 1 && prefixed
+            ? [prefixed, derived]
+            : [derived, ...(prefixed ? [prefixed] : [])];
+        let chosen = candidates.find((name) => ownerOf(request.schemaName, name) === undefined);
+        const base = candidates[0]!;
+        for (let suffix = 2; chosen === undefined; suffix += 1) {
+            const name = fitName(base, `_${suffix}`);
+            if (ownerOf(request.schemaName, name) === undefined) {
+                chosen = name;
+            }
+        }
+        claim(request.schemaName, chosen, index);
+        assignments[index] = {
+            tableName: chosen,
+            renamed: chosen.toUpperCase() !== cleanIdentifier(request.derivedName).toUpperCase(),
+            conflictWith: null,
+        };
+    });
+    return assignments as ExportTableAssignment[];
+}
+
+// ---------------------------------------------------------------------------
+// Shared prerequisites
+// ---------------------------------------------------------------------------
+
+/** Shared prerequisite definitions already emitted by one multi-file export. */
+export interface PrerequisiteLedger {
+    readonly definitions: Map<string, string>;
+}
+
+export function createPrerequisiteLedger(): PrerequisiteLedger {
+    return { definitions: new Map() };
+}
+
+export interface PrerequisiteDedupResult {
+    readonly script: string;
+    /** Display names of prerequisites that conflict with an earlier file. */
+    readonly conflicts: readonly string[];
+}
+
+/** Executable text of a batch, so comment-only differences are not conflicts. */
+function executableSql(batch: string): string {
+    return batch
+        .split(/\r\n|\r|\n/)
+        .map((line) => line.trim())
+        .filter((line) => line !== '' && !line.startsWith('--'))
+        .join(' ')
+        .replace(/\s+/g, ' ');
+}
+
+const SHARED_OBJECT_DISPLAY_NAME =
+    /^\s*CREATE\s+(?:DATABASE\s+SCOPED\s+CREDENTIAL|EXTERNAL\s+DATA\s+SOURCE|EXTERNAL\s+FILE\s+FORMAT)\s+(\[(?:[^\]]|\]\])*\]|\S+)/gim;
+
+/** Keys for the shared prerequisite objects created in *batch*. */
+function sharedObjectKeys(batch: string): string[] {
+    const keys = new Set<string>();
+    // Run against an empty set purely to collect the batch's object keys.
+    deduplicateSharedPrerequisites(batch, keys);
+    return [...keys];
+}
+
+/** Comment out a whole script, one `--` per line, so no batch can run. */
+export function commentOutScript(script: string): string {
+    return script
+        .replace(/\s+$/, '')
+        .split(/\r\n|\r|\n/)
+        .map((line) => (line === '' ? '--' : `-- ${line}`))
+        .join('\n');
+}
+
+/**
+ * Drop one file's shared prerequisite batches that an earlier file already
+ * created with an identical definition.
+ *
+ * When a same-named prerequisite was created earlier with a *different*
+ * definition, the file's own statements (the external table using that file
+ * format, the BULK INSERT using that data source, ...) would silently run
+ * against the earlier object. The whole file is therefore commented out, its
+ * conflicting names are returned, and none of its prerequisites are recorded
+ * in *ledger*.
+ */
+export function deduplicateExportPrerequisites(
+    script: string,
+    ledger: PrerequisiteLedger,
+    label?: string,
+): PrerequisiteDedupResult {
+    const pending = new Map<string, string>();
+    const conflicts = new Set<string>();
+    const kept: string[] = [];
+    for (const batch of splitGoBatches(script)) {
+        const keys = sharedObjectKeys(batch);
+        if (keys.length === 0) {
+            kept.push(batch);
+            continue;
+        }
+        const definition = executableSql(batch);
+        const prior = keys.map((key) => pending.get(key) ?? ledger.definitions.get(key));
+        if (prior.every((existing) => existing === definition)) {
+            kept.push(
+                '-- Skipped: the shared prerequisite object(s) in this batch\n' +
+                    '-- are already created earlier in this export.',
+            );
+            continue;
+        }
+        if (prior.some((existing) => existing !== undefined && existing !== definition)) {
+            const names = [...batch.matchAll(SHARED_OBJECT_DISPLAY_NAME)]
+                .map((match) => match[1] ?? '')
+                .filter(Boolean);
+            (names.length > 0 ? names : ['a shared object']).forEach((name) => conflicts.add(name));
+            continue;
+        }
+        keys.forEach((key) => pending.set(key, definition));
+        kept.push(batch);
+    }
+    if (conflicts.size > 0) {
+        const names = [...conflicts];
+        return {
+            script: [
+                `-- CONFLICT: ${sqlComment(names.join(', '))} was already created earlier in this export`,
+                '-- with a different definition. Every statement for',
+                `-- ${label ? sqlComment(label) : 'this file'} is commented out so it cannot run against that`,
+                '-- other definition; give it a unique name and export again.',
+                commentOutScript(script),
+            ].join('\n'),
+            conflicts: names,
+        };
+    }
+    pending.forEach((definition, key) => ledger.definitions.set(key, definition));
+    return { script: kept.join('\nGO\n'), conflicts: [] };
+}

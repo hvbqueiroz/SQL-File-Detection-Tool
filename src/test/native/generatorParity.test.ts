@@ -41,12 +41,13 @@ const baseline = loadBaseline();
  * Intentional, narrow divergence: Python names every CSV-family format
  * `ff_csv_format`, so a TSV and a CSV in one script collide on one name and
  * the second definition is lost. The native generator suffixes non-default
- * delimited layouts (`ff_csv_<hash>_format`, see `defaultExternalFormatName`);
+ * delimited layouts (`ff_csv_<hash>_format`, see `defaultExternalFormatName`),
+ * and likewise non-default compressed columnar layouts (`ff_parquet_<hash>_format`);
  * that suffix alone is folded back before comparing. The suffix behaviour is
  * asserted in `generatorMatrix.test.ts`.
  */
 function normaliseIntentionalDivergence(sql: string): string {
-    return sql.replace(/\bff_csv_[0-9a-f]{8}_format\b/g, 'ff_csv_format');
+    return sql.replace(/\bff_([a-z]+)_[0-9a-f]{8}_format\b/g, 'ff_$1_format');
 }
 
 async function portableMetadata(relative: string): Promise<GeneratorMetadata> {

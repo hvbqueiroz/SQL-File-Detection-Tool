@@ -40,11 +40,16 @@ import type {
     StatementKind,
 } from './types';
 import {
-    deduplicateSharedPrerequisites,
     generateAllStatements,
     generateCompleteDdl,
     resolveTableName,
 } from './sql/generator';
+import {
+    assignExportTableNames,
+    createPrerequisiteLedger,
+    deduplicateExportPrerequisites,
+} from './sql/multiFileExport';
+import { sqlComment } from './sql/escaping';
 import { DEFAULT_TARGET_PLATFORM, PLATFORMS, normalizePlatform } from './sql/typeMapping';
 import type { ExternalDataSourceType } from './sql/credentialWizard';
 
@@ -111,6 +116,16 @@ export interface GenerationRequest {
 export interface ExportEntry {
     readonly metadata: GeneratorMetadata;
     readonly tableName?: string | null;
+    /**
+     * This file's own storage URL (percent-encoded). When omitted, the
+     * request's `storageUrl` is used only if it can address this file: a
+     * folder URL (ending in `/`, which the generator completes with the file
+     * name) or a single-entry export. Otherwise placeholders are generated
+     * rather than pointing every table at the same blob.
+     */
+    readonly storageUrl?: string | null;
+    /** Name used in comments; defaults to the file name. */
+    readonly label?: string;
 }
 
 /** Options for {@link NativeAnalysisService.generateMultiFileScript}. */
@@ -377,23 +392,57 @@ export class NativeAnalysisService {
     /**
      * Generate one script for several files, creating shared prerequisites
      * (master key, credentials, data sources, file formats) only once.
+     *
+     * Every file gets its own destination table, and a file whose prerequisite
+     * or explicit table name conflicts with an earlier file is commented out
+     * rather than allowed to run against the other file's objects.
      */
     generateMultiFileScript(request: MultiFileRequest): string {
-        const seen = new Set<string>();
+        const schemaName = request.schemaName ?? 'dbo';
+        const labelOf = (entry: ExportEntry): string =>
+            entry.label
+            ?? (typeof entry.metadata.file_name === 'string' && entry.metadata.file_name
+                ? entry.metadata.file_name
+                : path.basename(String(entry.metadata.file_path ?? 'file')));
+        const names = assignExportTableNames(request.entries.map((entry) => ({
+            schemaName,
+            derivedName: resolveTableName(entry.metadata, null),
+            explicitName: entry.tableName || null,
+        })));
+        const sharedUrl = request.storageUrl ?? null;
+        const sharedUrlAddressesEachFile = sharedUrl !== null
+            && (request.entries.length === 1 || /\/$/.test(sharedUrl.split(/[?#]/, 1)[0] ?? ''));
+        const ledger = createPrerequisiteLedger();
         const chunks: string[] = [];
-        for (const entry of request.entries) {
+        request.entries.forEach((entry, index) => {
+            const label = labelOf(entry);
+            const assigned = names[index]!;
+            if (assigned.tableName === null) {
+                const other = request.entries[assigned.conflictWith];
+                chunks.push(
+                    `-- Skipped ${sqlComment(label)}: its table name is already used by ` +
+                        `${sqlComment(other ? labelOf(other) : 'another file')} in this export. ` +
+                        'Give it a unique table name.',
+                );
+                return;
+            }
             const script = generateCompleteDdl(entry.metadata, {
-                tableName: entry.tableName ?? null,
-                schemaName: request.schemaName ?? 'dbo',
+                tableName: assigned.tableName,
+                schemaName,
                 dataSource: request.dataSource ?? 'MyDataSource',
                 credentialName: request.credentialName ?? null,
                 authMethod: request.authMethod ?? null,
                 targetPlatform: request.targetPlatform ?? DEFAULT_TARGET_PLATFORM,
-                storageUrl: request.storageUrl ?? null,
+                storageUrl: entry.storageUrl !== undefined
+                    ? entry.storageUrl
+                    : sharedUrlAddressesEachFile ? sharedUrl : null,
                 dataSourceType: request.dataSourceType ?? null,
             });
-            chunks.push(markProvisionalSql(deduplicateSharedPrerequisites(script, seen), entry.metadata));
-        }
+            chunks.push(markProvisionalSql(
+                deduplicateExportPrerequisites(script, ledger, label).script,
+                entry.metadata,
+            ));
+        });
         return chunks.join('\n\n');
     }
 
