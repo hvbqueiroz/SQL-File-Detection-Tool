@@ -2883,6 +2883,33 @@ test('export all skips a file whose explicit table name another file already use
 });
 
 /** Holds the export's own (non-cooperative) reads until released. */
+test('export all keeps a vanished file explicit table name reserved after reopening', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const sales = path.join(record.downloadDir, 'sales.csv');
+        const legacy = path.join(record.downloadDir, 'legacy.csv');
+        fs.writeFileSync(sales, 'id\n1\n');
+        fs.writeFileSync(legacy, 'id\n2\n');
+        await ui.loadFiles([sales, legacy]);
+        const legacyId = snapshot(record).files[1]!.id;
+        await ui.handle({ type: 'selectFile', fileId: legacyId });
+        await ui.handle({ type: 'setTableName', fileId: legacyId, value: 'sales' });
+        await ui.loadFiles([sales, legacy]);
+        fs.rmSync(legacy);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /CREATE TABLE \[dbo\]\.\[sales_2\]/);
+        assert.doesNotMatch(sql, /CREATE TABLE \[dbo\]\.\[sales\]\s/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+/** Holds the export's own (non-cooperative) reads until released. */
 class HeldExportService extends NativeAnalysisService {
     readonly exporting = gate<void>();
     readonly resume = gate<void>();

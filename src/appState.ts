@@ -60,6 +60,12 @@ export interface RegisteredFile {
 /** Default preview row count. Bounded again on every request. */
 export const DEFAULT_PREVIEW_ROWS = 25;
 
+function settingsIdentityOf(canonicalPath: string): string {
+    return crypto.createHash('sha256')
+        .update(process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath)
+        .digest('hex');
+}
+
 export interface AppStateOptions {
     readonly version: string;
     readonly platform?: TargetPlatform;
@@ -337,15 +343,29 @@ export class AppStateStore {
             return undefined;
         }
         const canonical = path.normalize(reference.realPath);
-        const settingsIdentity = crypto.createHash('sha256')
-            .update(process.platform === 'win32' ? canonical.toLowerCase() : canonical)
-            .digest('hex');
+        const settingsIdentity = settingsIdentityOf(canonical);
         if (current.settingsIdentity === settingsIdentity) {
             return current;
         }
         const identified = { ...current, settingsIdentity };
         this.registry.set(fileId, identified);
         return identified;
+    }
+
+    /**
+     * A read-only handle for a file that can no longer be validated (for
+     * example, deleted since listing). Its settings identity comes from the
+     * listed path, so saved settings such as an explicit table name still
+     * apply when reporting it; it is never registered or written through.
+     */
+    unresolvedFile(fileId: string): RegisteredFile | undefined {
+        const file = this.lookup(fileId);
+        if (!file) {
+            return undefined;
+        }
+        return file.settingsIdentity
+            ? file
+            : { ...file, settingsIdentity: settingsIdentityOf(path.normalize(file.absolutePath)) };
     }
 
     settingsFor(file: RegisteredFile, fallback: FileSettings = DEFAULT_FILE_SETTINGS): FileSettings {
