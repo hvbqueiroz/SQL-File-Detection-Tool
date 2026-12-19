@@ -192,7 +192,7 @@ test('release and optional live workflows retain their trigger, secret and immut
     assert.match(workflow.jobs.publish.if, /refs\/heads\/main/);
     assert.deepEqual(workflow.jobs.publish.needs, ['build', 'installed-ui']);
     const installed = workflow.jobs['installed-ui'];
-    assert.deepEqual(installed.strategy.matrix.os, ['windows-2022', 'macos-14']);
+    assert.deepEqual(installed.strategy.matrix.os, ['windows-2022', 'macos-latest']);
     assert.ok(!JSON.stringify(installed).includes('secrets.'));
     assert.ok(installed.steps.some((step) =>
         step.run?.includes('--vsix .artifacts/release/extension.vsix --progressive-preview')));
