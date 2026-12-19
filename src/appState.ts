@@ -15,6 +15,7 @@
  */
 
 import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as path from 'path';
 
 import type {
@@ -358,14 +359,19 @@ export class AppStateStore {
      * listed path, so saved settings such as an explicit table name still
      * apply when reporting it; it is never registered or written through.
      */
-    unresolvedFile(fileId: string): RegisteredFile | undefined {
+    async unresolvedFile(fileId: string): Promise<RegisteredFile | undefined> {
         const file = this.lookup(fileId);
         if (!file) {
             return undefined;
         }
-        return file.settingsIdentity
-            ? file
-            : { ...file, settingsIdentity: settingsIdentityOf(path.normalize(file.absolutePath)) };
+        if (file.settingsIdentity) {
+            return file;
+        }
+        // Resolve the surviving parent so links match identifyFile's real path.
+        const parent = await fs.promises.realpath(path.dirname(file.absolutePath))
+            .catch(() => path.dirname(file.absolutePath));
+        const canonical = path.normalize(path.join(parent, path.basename(file.absolutePath)));
+        return { ...file, settingsIdentity: settingsIdentityOf(canonical) };
     }
 
     settingsFor(file: RegisteredFile, fallback: FileSettings = DEFAULT_FILE_SETTINGS): FileSettings {

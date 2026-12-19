@@ -2909,6 +2909,34 @@ test('export all keeps a vanished file explicit table name reserved after reopen
     }
 });
 
+test('a vanished file opened through a directory link keeps its saved explicit table name', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const real = path.join(record.downloadDir, 'real');
+        const link = path.join(record.downloadDir, 'link');
+        fs.mkdirSync(real);
+        fs.symlinkSync(real, link, 'junction');
+        const sales = path.join(link, 'sales.csv');
+        const legacy = path.join(link, 'legacy.csv');
+        fs.writeFileSync(sales, 'id\n1\n');
+        fs.writeFileSync(legacy, 'id\n2\n');
+        await ui.loadFiles([sales, legacy]);
+        const legacyId = snapshot(record).files[1]!.id;
+        await ui.handle({ type: 'selectFile', fileId: legacyId });
+        await ui.handle({ type: 'setTableName', fileId: legacyId, value: 'sales' });
+        await ui.loadFiles([sales, legacy]);
+        fs.rmSync(legacy);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'exportAllSql' });
+        assert.match(record.saved[0].content, /CREATE TABLE \[dbo\]\.\[sales_2\]/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
 /** Holds the export's own (non-cooperative) reads until released. */
 class HeldExportService extends NativeAnalysisService {
     readonly exporting = gate<void>();

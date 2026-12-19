@@ -2147,7 +2147,7 @@ export class UiController {
                     }
                     // A file that vanished or became unreadable is reported as
                     // failed rather than aborting the other files' export.
-                    registered ??= this.store.unresolvedFile(files[index].id);
+                    registered ??= await this.store.unresolvedFile(files[index].id);
                     if (!registered) {
                         continue;
                     }
