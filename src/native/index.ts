@@ -77,6 +77,17 @@ export {
 } from './sql/generator';
 export { generateOpenrowset, type OpenrowsetOptions } from './sql/openrowset';
 export {
+    assignExportTableNames,
+    commentOutScript,
+    createPrerequisiteLedger,
+    deduplicateExportPrerequisites,
+    MAX_SQL_IDENTIFIER_LENGTH,
+    type ExportTableAssignment,
+    type ExportTableRequest,
+    type PrerequisiteDedupResult,
+    type PrerequisiteLedger,
+} from './sql/multiFileExport';
+export {
     DEFAULT_TARGET_PLATFORM,
     PLATFORMS,
     PLATFORM_FEATURES,
