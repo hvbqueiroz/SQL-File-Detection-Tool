@@ -1956,6 +1956,49 @@ describe('review round 2 regressions', () => {
         );
     });
 
+    it('keeps URL root segments encoded and decodes only the relative path', () => {
+        const onelake = 'onelake.dfs.fabric.microsoft.com';
+        const expectedRoot = `abfss://Sales%20Workspace@${onelake}/My%20Lakehouse.Lakehouse/Files`;
+        for (const url of [
+            `abfss://Sales Workspace@${onelake}/My Lakehouse.Lakehouse/Files/a%20b/c.csv`,
+            `abfss://Sales%20Workspace@${onelake}/My%20Lakehouse.Lakehouse/Files/a%20b/c.csv`,
+            `https://${onelake}/Sales%20Workspace/My%20Lakehouse.Lakehouse/Files/a%20b/c.csv`,
+            `https://${onelake}/Sales Workspace/My Lakehouse.Lakehouse/Files/a b/c.csv`,
+        ]) {
+            assert.deepStrictEqual(fabricOnelakeParts(url, 'x.csv'), [expectedRoot, 'a b/c.csv'], url);
+        }
+        // `%2F` inside a root segment must not shift the split.
+        assert.deepStrictEqual(
+            fabricOnelakeParts(`https://${onelake}/ws%2Fx/lh%2FFiles/Files/d.csv`, 'x.csv'),
+            [`abfss://ws%2Fx@${onelake}/lh%2FFiles/Files`, 'd.csv'],
+        );
+        assert.deepStrictEqual(
+            azureBulkStorageParts('https://acct.blob.core.windows.net/my%2Fc/dir%2Fx/f.csv', 'x'),
+            ['https://acct.blob.core.windows.net/my%2Fc', 'dir/x/f.csv'],
+        );
+        assert.deepStrictEqual(
+            azureVirtualizationParts('abfss://my c@acct.dfs.core.windows.net/d/f.csv', 'x'),
+            ['adls://my%20c@acct.dfs.core.windows.net', 'd/f.csv'],
+        );
+        assert.deepStrictEqual(
+            sqlServerStorageParts('https://acct.blob.core.windows.net/my%2Fc/a%20b.csv', 'x', 'sql_server_2022'),
+            ['abs://my%2Fc@acct.blob.core.windows.net', 'a b.csv'],
+        );
+        assert.deepStrictEqual(
+            sqlServerStorageParts('wasbs://acct.blob.core.windows.net/my c/a%20b.csv', 'x', 'sql_server_2019'),
+            ['wasbs://my%20c@acct.blob.core.windows.net', 'a b.csv'],
+        );
+        assert.deepStrictEqual(
+            sqlServerStorageParts('abfss://my c@acct.dfs.core.windows.net/a.csv', 'x', 'sql_server_2022'),
+            ['adls://my%20c@acct.dfs.core.windows.net', 'a.csv'],
+        );
+        // Real container names such as `$web` keep their URI spelling.
+        assert.deepStrictEqual(
+            azureBulkStorageParts('https://acct.blob.core.windows.net/$web/i.csv', 'x'),
+            ['https://acct.blob.core.windows.net/$web', 'i.csv'],
+        );
+    });
+
     it('names external file formats from the effective format configuration', () => {
         const text: GeneratorMetadata = {
             ...csvMetadata(),

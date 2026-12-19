@@ -72,17 +72,56 @@ function fallbackFileName(fileName: string): string {
 export function decodeUrlPath(path: string): string {
     return path
         .split('/')
-        .map((segment) => {
-            if (!segment.includes('%')) {
-                return segment;
-            }
-            try {
-                return decodeURIComponent(segment);
-            } catch {
-                return segment;
-            }
-        })
+        .map(decodeSegment)
         .join('/');
+}
+
+function decodeSegment(segment: string): string {
+    if (!segment.includes('%')) {
+        return segment;
+    }
+    try {
+        return decodeURIComponent(segment);
+    } catch {
+        return segment;
+    }
+}
+
+// RFC 3986 `pchar` minus `@` and `%`, plus `<`/`>` so placeholders such as
+// `<container>` stay readable in generated SQL.
+const ROOT_SEGMENT_SAFE = /^[A-Za-z0-9\-._~!$&'()*+,;=:<>]$/;
+
+/**
+ * Canonical percent-encoded form of one URL root segment (container,
+ * workspace, lakehouse item, ...).
+ *
+ * Raw and already-encoded spellings of the same name normalise identically,
+ * and a `%2F` stays encoded so it cannot become a path separator.
+ */
+export function encodeUrlRootSegment(segment: string): string {
+    let result = '';
+    for (const char of decodeSegment(segment)) {
+        result += ROOT_SEGMENT_SAFE.test(char) ? char : encodeURIComponent(char);
+    }
+    return result;
+}
+
+function encodeUrlRootPath(path: string): string {
+    return path.split('/').map(encodeUrlRootSegment).join('/');
+}
+
+/** Normalise the user-info (`container@` / `workspace@`) part of an authority. */
+function encodeAuthority(authority: string): string {
+    const at = authority.lastIndexOf('@');
+    if (at < 0) {
+        return authority;
+    }
+    return `${encodeUrlRootSegment(authority.slice(0, at))}@${authority.slice(at + 1)}`;
+}
+
+/** Trimmed raw (still percent-encoded) path of a parsed URL. */
+function rawPath(parsed: ParsedUrl): string {
+    return parsed.path.replace(/^\/+|\/+$/g, '');
 }
 
 /**
@@ -337,7 +376,9 @@ export function sqlServerStorageParts(
     const parsed = urlparse(normalized);
     const scheme = parsed.scheme;
     let host = parsed.netloc;
-    const path = decodeUrlPath(parsed.path.replace(/^\/+|\/+$/g, ''));
+    // Split root segments off the raw path; only the remainder is decoded.
+    const raw = rawPath(parsed);
+    const path = decodeUrlPath(raw);
 
     const schemeMap: Record<string, string> = {
         abs: is2019 ? 'wasbs' : 'abs',
@@ -355,16 +396,20 @@ export function sqlServerStorageParts(
     if (scheme in schemeMap && host !== '' && validSchemeHost) {
         const targetScheme = schemeMap[scheme];
         let relativePath = path;
-        if (!host.includes('@') && path !== '') {
-            const [container, separator, remainder] = partition(path, '/');
-            host = `${container}@${host}`;
-            relativePath = separator ? remainder : '';
+        if (!host.includes('@') && raw !== '') {
+            const [container, separator, remainder] = partition(raw, '/');
+            host = `${encodeUrlRootSegment(container)}@${host}`;
+            relativePath = separator ? decodeUrlPath(remainder) : '';
+        } else {
+            host = encodeAuthority(host);
         }
         return [`${targetScheme}://${host}`, relativePath || fallback];
     }
 
     if (scheme === 'https' && host !== '') {
-        const [container, separator, remainder] = partition(path, '/');
+        const [rawContainer, separator, rawRemainder] = partition(raw, '/');
+        const container = encodeUrlRootSegment(rawContainer);
+        const remainder = decodeUrlPath(rawRemainder);
         const lowerHost = host.toLowerCase();
         let targetScheme: string;
         if (isAzureDfsHost(authorityHostname(lowerHost))) {
@@ -400,7 +445,7 @@ export function sqlServerStorageParts(
         // handler: the account is unknown, so emit a placeholder root.
         const targetScheme = is2019 ? 'wasbs' : 'abs';
         return [
-            `${targetScheme}://${host}@<storage_account>.blob.core.windows.net`,
+            `${targetScheme}://${encodeUrlRootSegment(host)}@<storage_account>.blob.core.windows.net`,
             path || fallback,
         ];
     }
@@ -432,7 +477,16 @@ export function parseAzureStorageUrl(
     const parsed = urlparse(normalized);
     const scheme = parsed.scheme;
     const host = parsed.netloc;
-    const path = decodeUrlPath(parsed.path.replace(/^\/+|\/+$/g, ''));
+    const raw = rawPath(parsed);
+    const path = decodeUrlPath(raw);
+    const splitContainer = (): [string, string, string] => {
+        const [container, separator, remainder] = partition(raw, '/');
+        return [
+            host,
+            encodeUrlRootSegment(container) || '<container>',
+            (separator ? decodeUrlPath(remainder) : '') || fallback,
+        ];
+    };
 
     const hostname = authorityHostname(host);
     const validSchemeHost =
@@ -440,15 +494,15 @@ export function parseAzureStorageUrl(
         || (['adls', 'abfs', 'abfss'].includes(scheme) && isAzureDfsHost(hostname));
     if (AZURE_STORAGE_SCHEMES.has(scheme) && host !== '' && validSchemeHost) {
         if (host.includes('@')) {
-            const [container, , account] = partition(host, '@');
+            const at = host.lastIndexOf('@');
+            const container = encodeUrlRootSegment(host.slice(0, at));
             return [
-                account || AZURE_PLACEHOLDER_ACCOUNT,
+                host.slice(at + 1) || AZURE_PLACEHOLDER_ACCOUNT,
                 container || '<container>',
                 path || fallback,
             ];
         }
-        const [container, separator, remainder] = partition(path, '/');
-        return [host, container || '<container>', (separator ? remainder : '') || fallback];
+        return splitContainer();
     }
 
     const lowerHost = host.toLowerCase();
@@ -457,12 +511,11 @@ export function parseAzureStorageUrl(
         (isAzureBlobHost(authorityHostname(lowerHost)) ||
             isAzureDfsHost(authorityHostname(lowerHost)))
     ) {
-        const [container, separator, remainder] = partition(path, '/');
-        return [host, container || '<container>', (separator ? remainder : '') || fallback];
+        return splitContainer();
     }
 
     if (scheme === 'azure' && host !== '') {
-        return [AZURE_PLACEHOLDER_ACCOUNT, host, path || fallback];
+        return [AZURE_PLACEHOLDER_ACCOUNT, encodeUrlRootSegment(host), path || fallback];
     }
 
     return fallbackTriple;
@@ -506,7 +559,7 @@ export function azureVirtualizationParts(
 export function splitOnFilesSegment(path: string): [string, boolean, string] {
     const segments = path.split('/');
     for (let index = 0; index < segments.length; index += 1) {
-        if (segments[index].toLowerCase() === 'files') {
+        if (decodeSegment(segments[index]).toLowerCase() === 'files') {
             return [
                 segments.slice(0, index + 1).join('/'),
                 true,
@@ -535,7 +588,7 @@ export function fabricOnelakeParts(
     const parsed = urlparse(normalized);
     const scheme = parsed.scheme;
     const host = parsed.netloc;
-    const path = decodeUrlPath(parsed.path.replace(/^\/+|\/+$/g, ''));
+    const path = rawPath(parsed);
 
     if (
         (scheme === 'abfs' || scheme === 'abfss')
@@ -546,7 +599,10 @@ export function fabricOnelakeParts(
         if (!separator) {
             return fallbackPair;
         }
-        return [`abfss://${host}/${root}`, remainder || fallback];
+        return [
+            `abfss://${encodeAuthority(host)}/${encodeUrlRootPath(root)}`,
+            decodeUrlPath(remainder) || fallback,
+        ];
     }
 
     if (
@@ -558,7 +614,7 @@ export function fabricOnelakeParts(
         const [pathWorkspace, separator, remainder] = partition(path, '/');
         const workspace = privateHost
             ? authorityHostname(host).split('.')[0]
-            : pathWorkspace;
+            : encodeUrlRootSegment(pathWorkspace);
         const itemPath = privateHost ? path : remainder;
         if (!privateHost && !separator) {
             return fallbackPair;
@@ -567,7 +623,10 @@ export function fabricOnelakeParts(
         if (!filesSeparator) {
             return fallbackPair;
         }
-        return [`abfss://${workspace}@${host}/${root}`, tail || fallback];
+        return [
+            `abfss://${workspace}@${host}/${encodeUrlRootPath(root)}`,
+            decodeUrlPath(tail) || fallback,
+        ];
     }
 
     return fallbackPair;

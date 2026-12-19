@@ -17,7 +17,7 @@ import { after, before, describe, it } from 'node:test';
 import type { SchemaTree } from 'hyparquet' with { 'resolution-mode': 'import' };
 
 import { buildCompressors, parquetTypeName } from '../../native/analysis/parquet';
-import { currentIcebergSchema } from '../../native/analysis/iceberg';
+import { currentIcebergPartitionSpec, currentIcebergSchema } from '../../native/analysis/iceberg';
 import { SimpleCancellationTokenSource } from '../../native/cancellation';
 import { CancellationError, LimitExceededError } from '../../native/errors';
 import {
@@ -422,6 +422,27 @@ describe('malformed, truncated and hostile input', () => {
         void _unused;
         assert.strictEqual(currentIcebergSchema(withoutCurrent)['schema-id'], 1);
         assert.strictEqual(currentIcebergSchema({ schema: metadata.schema })['schema-id'], 0);
+    });
+
+    it('prefers the default Iceberg partition spec over the deprecated v1 field', () => {
+        const spec = (name: string): unknown => ({ name, transform: 'identity', 'source-id': 1, 'field-id': 1000 });
+        const metadata = {
+            'partition-spec': [spec('stale')],
+            'partition-specs': [
+                { 'spec-id': 0, fields: [spec('stale')] },
+                { 'spec-id': 2, fields: [spec('newest')] },
+                { 'spec-id': 1, fields: [spec('current')] },
+            ],
+            'default-spec-id': 1,
+        };
+        assert.deepStrictEqual(currentIcebergPartitionSpec(metadata), [spec('current')]);
+        const { 'default-spec-id': _unused, ...withoutDefault } = metadata;
+        void _unused;
+        assert.deepStrictEqual(currentIcebergPartitionSpec(withoutDefault), [spec('newest')]);
+        assert.deepStrictEqual(
+            currentIcebergPartitionSpec({ 'partition-spec': metadata['partition-spec'] }),
+            [spec('stale')],
+        );
     });
 
     it('infers exact CSV numerics without rounding boundary values', async () => {
