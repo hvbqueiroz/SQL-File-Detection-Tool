@@ -33,6 +33,7 @@ import {
     normalizeDataSourceType,
 } from './credentialWizard';
 import {
+    affixedIdentifier,
     bulkDataSourceNames,
     cleanIdentifier,
     displayDelimiter,
@@ -69,6 +70,7 @@ import {
     baseName,
     fabricOnelakeParts,
     looksLikeCloudUrl,
+    singleFileStorageUrl,
     sqlServerStorageParts,
     storageUrlKind,
     storageUrlSupportedByPlatform,
@@ -78,6 +80,7 @@ import {
     credentialClause,
     credentialDdl,
     credentialIdentifier,
+    defaultExternalFormatName,
     determineFormatConfig,
     displayFileName,
     columnSqlType,
@@ -95,6 +98,7 @@ import {
     singleLobKeyword,
     splitextRoot,
     targetTableColumnLimitGuidance,
+    terminatorLiteral,
     type AuthMethod,
 } from './generatorHelpers';
 import {
@@ -161,6 +165,11 @@ function storageAuthMethod(
     if (kind === 's3') {
         return 's3_access_key';
     }
+    // Anonymous containers need no credential on any SQL Server version
+    // ("CREDENTIAL isn't required for data sets that allow anonymous access").
+    if (authMethod === 'public') {
+        return 'public';
+    }
     if (targetPlatform === 'sql_server_2019') {
         return 'storage_key';
     }
@@ -173,7 +182,11 @@ function bulkStorageAuthMethod(
     targetPlatform: TargetPlatform,
     storageUrl: string | null,
 ): AuthMethod {
-    if (targetPlatform === 'sql_server_2019' && storageUrlKind(storageUrl) === 'azure') {
+    if (
+        targetPlatform === 'sql_server_2019' &&
+        storageUrlKind(storageUrl) === 'azure' &&
+        authMethod !== 'public'
+    ) {
         return 'sas';
     }
     return storageAuthMethod(authMethod, targetPlatform, storageUrl);
@@ -517,9 +530,9 @@ function bulkInsertFabricAlternatives(
     const bulkPath = quoteLiteral(relativePath);
     const sourceName = quoteLiteral(dataSource);
 
-    const tableName = escapeIdentifier(
-        rawTableName ? rawTableName : derivedTableName(metadata),
-    );
+    const rawTable = rawTableName ? rawTableName : derivedTableName(metadata);
+    const tableName = escapeIdentifier(rawTable);
+    const stagingTableName = escapeIdentifier(affixedIdentifier(rawTable, 'stg_', ''));
     const schemaName = escapeIdentifier(rawSchemaName);
 
     const header = [
@@ -599,7 +612,7 @@ function bulkInsertFabricAlternatives(
     const body = [
         '-- Option 1: SELECT INTO from OPENROWSET (creates a new staging table)',
         `SELECT ${columnList}`,
-        `INTO [${schemaName}].[stg_${tableName}]`,
+        `INTO [${schemaName}].[${stagingTableName}]`,
         'FROM OPENROWSET(',
         `    BULK '${bulkPath}',`,
         `    DATA_SOURCE     = '${sourceName}',`,
@@ -644,7 +657,8 @@ export function generateBulkInsert(
     options: BulkInsertOptions = {},
 ): string {
     const targetPlatform = normalizePlatform(options.targetPlatform);
-    const storageUrl = options.storageUrl ?? null;
+    // BULK INSERT loads exactly one file, so a folder URL needs the file name.
+    const storageUrl = singleFileStorageUrl(options.storageUrl, displayFileName(metadata));
     const dataSource = options.dataSource ?? 'MyDataSource';
     const includePrereq = options.includePrereq ?? true;
     const rawSchemaName = options.schemaName ?? 'dbo';
@@ -845,7 +859,7 @@ export function generateExternalFileFormat(
     }
 
     const formatName = escapeIdentifier(
-        options.formatName ? options.formatName : `ff_${metadata.file_type}_format`,
+        options.formatName ? options.formatName : defaultExternalFormatName(metadata),
     );
 
     const config = determineFormatConfig(metadata);
@@ -890,7 +904,7 @@ export function generateExternalFileFormat(
         }
         if (config.string_delimiter) {
             delimitedOptions.push(
-                `        STRING_DELIMITER = '${quoteLiteral(config.string_delimiter)}'`,
+                `        STRING_DELIMITER = '${terminatorLiteral(config.string_delimiter)}'`,
             );
         }
         if (config.date_format) {
@@ -1082,7 +1096,7 @@ export function generateExternalTable(
     );
     const location = String(options.location || relativePath).split('\\').join('/');
     const fileFormat = escapeIdentifier(
-        options.fileFormat ? options.fileFormat : `ff_${metadata.file_type}_format`,
+        options.fileFormat ? options.fileFormat : defaultExternalFormatName(metadata),
     );
     const tableName = escapeIdentifier(rawTableName);
     const schemaName = escapeIdentifier(options.schemaName ?? 'dbo');
@@ -1389,6 +1403,18 @@ export function generateCredentialSetup(options: CredentialSetupOptions = {}): s
     // refusing to emit the data source leaves that statement referring to an
     // object nothing creates - which is error 12703 / 46501 at run time.
     if (!formatSupported && !FORMATS_READ_WITHOUT_FILE_FORMAT.has(config.format_type)) {
+        if (config.format_type === '') {
+            // Excel / Iceberg have no external file format on any platform, so
+            // a "2022 or later" hint would be wrong on 2025 and Azure SQL too.
+            const fileType = String(
+                metadata?.parser_overrides?.format ?? metadata?.file_type ?? '',
+            );
+            return notSupportedMessage(
+                `EXTERNAL DATA SOURCE SETUP (${fileType.toUpperCase()})`,
+                targetPlatform,
+                noExternalFormatGuidance(fileType),
+            );
+        }
         return notSupportedMessage(
             `EXTERNAL DATA SOURCE SETUP (${config.format_type})`,
             targetPlatform,
@@ -1557,7 +1583,7 @@ export function generateJsonFunctions(
     options: StatementOptions = {},
 ): string {
     const targetPlatform = normalizePlatform(options.targetPlatform);
-    const storageUrl = options.storageUrl ?? null;
+    const storageUrl = singleFileStorageUrl(options.storageUrl, displayFileName(metadata));
     const dataSource = options.dataSource ?? 'MyDataSource';
     const incompatibleStorage = storageCompatibilityMessage(storageUrl, targetPlatform);
     if (incompatibleStorage) {
@@ -1708,10 +1734,10 @@ export function generateJsonFunctions(
         }
         lines.push(
             '',
-            '-- The statements below work on one document at a time, so they',
-            '-- read a single line. Concatenated NDJSON is not one document.',
-            'DECLARE @json NVARCHAR(MAX);',
-            'SELECT TOP (1) @json = json_doc',
+            '-- Stage every line once; the INSERT in section 8 loads all of them.',
+            'DECLARE @ndjson TABLE (json_doc NVARCHAR(MAX) NOT NULL);',
+            'INSERT INTO @ndjson (json_doc)',
+            'SELECT json_doc',
             'FROM OPENROWSET(',
             `    BULK '${filePathSql}',`,
             `    DATA_SOURCE     = '${jsonBulkSource}',`,
@@ -1719,6 +1745,11 @@ export function generateJsonFunctions(
         lines.push(...jsonRowFrameOptions(metadata, 4, '0x0a'));
         lines.push(
             ') WITH (json_doc NVARCHAR(MAX)) AS [src];  -- LF: one document per line',
+            '',
+            '-- The demos below work on one document at a time, so they use a',
+            '-- single line. Concatenated NDJSON is not one document.',
+            'DECLARE @json NVARCHAR(MAX);',
+            'SELECT TOP (1) @json = json_doc FROM @ndjson;',
             '',
         );
     } else if (jsonBulkSource && jsonSingleLobSource) {
@@ -1839,6 +1870,10 @@ export function generateJsonFunctions(
     );
 
     // ---- Section 3: nested objects ---------------------------------------
+    // @json holds one object (not an array of rows) for an object document
+    // and for remote NDJSON, where it is a single framed line.
+    const jsonIsSingleDocument =
+        jsonFormat === 'object' || (jsonBulkSource !== null && jsonFormat === 'ndjson');
     const nestedCols = Object.entries(nesting).filter(
         ([, kind]) => kind === 'object' || kind === 'array',
     );
@@ -1854,13 +1889,24 @@ export function generateJsonFunctions(
                 '',
                 `-- Expand nested ${kind === 'array' ? 'array' : 'object'}: ` +
                     `$.${sqlComment(colName)}`,
-                'SELECT',
-                '    parent.[key] AS parent_key,',
-                '    child.[key]  AS child_key,',
-                '    child.[value] AS child_value',
-                'FROM OPENJSON(@json) AS parent',
-                `CROSS APPLY OPENJSON(parent.[value], '${quoteJsonPath(colName)}') AS child;`,
             );
+            if (jsonIsSingleDocument) {
+                lines.push(
+                    'SELECT',
+                    '    child.[key]  AS child_key,',
+                    '    child.[value] AS child_value',
+                    `FROM OPENJSON(@json, '${quoteJsonPath(colName)}') AS child;`,
+                );
+            } else {
+                lines.push(
+                    'SELECT',
+                    '    parent.[key] AS parent_key,',
+                    '    child.[key]  AS child_key,',
+                    '    child.[value] AS child_value',
+                    'FROM OPENJSON(@json) AS parent',
+                    `CROSS APPLY OPENJSON(parent.[value], '${quoteJsonPath(colName)}') AS child;`,
+                );
+            }
         }
     }
 
@@ -1901,11 +1947,12 @@ export function generateJsonFunctions(
         lines.push(
             '',
             '-- ----------------------------------------------------------------',
-            '-- 6. JSON_MODIFY  — update a value in the JSON document',
+            '-- 6. JSON_MODIFY  — preview an updated copy of the JSON document',
+            '--    (@json itself is left unchanged for the INSERT below)',
             '-- ----------------------------------------------------------------',
-            `SET @json = JSON_MODIFY(@json, '${quoteJsonPath(firstCol)}', 'new_value');`,
-            '-- Verify: SELECT JSON_VALUE(@json, ' +
-                `'${sqlComment(quoteJsonPath(firstCol))}');`,
+            `SELECT JSON_MODIFY(@json, '${quoteJsonPath(firstCol)}', 'new_value') AS modified_json;`,
+            '-- To keep the change: SET @json = JSON_MODIFY(@json, ' +
+                `'${sqlComment(quoteJsonPath(firstCol))}', 'new_value');`,
         );
     }
 
@@ -1972,10 +2019,16 @@ export function generateJsonFunctions(
                 '-- ----------------------------------------------------------------',
                 `INSERT INTO [${schemaName}].[${tableName}] (${insertCols})`,
                 `SELECT ${insertCols}`,
-                'FROM OPENJSON(@json)',
+                ...(jsonBulkSource !== null && jsonFormat === 'ndjson'
+                    ? [
+                          '-- Every staged NDJSON line, not just the @json demo row',
+                          'FROM @ndjson AS [src]',
+                          'CROSS APPLY OPENJSON([src].json_doc)',
+                      ]
+                    : ['FROM OPENJSON(@json)']),
                 'WITH (',
                 openjsonWith,
-                ');',
+                jsonBulkSource !== null && jsonFormat === 'ndjson' ? ') AS [j];' : ');',
             );
         }
     }
@@ -2115,7 +2168,7 @@ export function generateBestPractices(
 
     const sizeBytes = metadata.file_size ?? 0;
     const sizeMb = sizeBytes / 1024 / 1024;
-    const sizeLabel = `${formatMegabytes(sizeBytes)} MB`;
+    const sizeLabel = formatMegabytes(sizeBytes);
     const rowsLabel = rowCount ? String(rowCount) : 'unknown';
 
     // A caller-supplied table name is the exact name used by CREATE TABLE /
@@ -2224,7 +2277,7 @@ export interface GenerateAllOptions {
     dataSourceType?: ExternalDataSourceType | string | null;
     /**
      * Name for the generated external file format. Defaults to
-     * `ff_<file_type>_format`.
+     * `ff_<file_type>_format` (see {@link defaultExternalFormatName}).
      */
     formatName?: string | null;
     /** Name for the generated external table. Defaults to `ext_<tableName>`. */
@@ -2297,7 +2350,7 @@ export function generateAllStatements(
         : `ext_${tableName}`;
     const fmtName = options.formatName
         ? cleanIdentifier(options.formatName)
-        : `ff_${stringOr(effectiveMetadata.file_type, 'csv')}_format`;
+        : defaultExternalFormatName(effectiveMetadata);
 
     const shared: StatementOptions = {
         tableName,

@@ -61,6 +61,34 @@ function fallbackFileName(fileName: string): string {
     return baseName(fileName) || '<file>';
 }
 
+/**
+ * Point a folder URL (`.../folder/`) at the file for single-file readers.
+ *
+ * The storage parsers strip trailing slashes, so a folder URL would otherwise
+ * yield the folder itself as the path of a `BULK INSERT` or `SINGLE_CLOB`
+ * read, which needs exactly one file. URLs that already name a file are
+ * returned unchanged; any query string or fragment is preserved.
+ */
+export function singleFileStorageUrl(
+    storageUrl: string | null | undefined,
+    fileName: string,
+): string | null {
+    if (storageUrl === null || storageUrl === undefined || storageUrl === '') {
+        return storageUrl ?? null;
+    }
+    const value = String(storageUrl).trim();
+    const name = baseName(fileName);
+    const suffixStart = [value.indexOf('?'), value.indexOf('#')]
+        .filter((index) => index >= 0)
+        .reduce((lowest, index) => Math.min(lowest, index), value.length);
+    const head = value.slice(0, suffixStart);
+    const parsed = urlparse(head.replace(/\\/g, '/'));
+    if (name === '' || !/[\\/]$/.test(head) || parsed.path.replace(/\/+$/, '') === '') {
+        return value;
+    }
+    return `${head}${name}${value.slice(suffixStart)}`;
+}
+
 const S3_SCHEMES: ReadonlySet<string> = new Set(['s3']);
 
 /** Platforms whose bulk readers can reach S3-compatible object storage. */

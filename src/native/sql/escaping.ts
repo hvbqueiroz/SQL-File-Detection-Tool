@@ -288,9 +288,32 @@ export function bulkDataSourceNames(
     dataSource: string,
     credentialName?: string | null,
 ): [string, string, string] {
-    const raw = `${dataSource}_Bulk`;
-    const credRaw = credentialName ? `${credentialName}_Bulk` : `cred_${raw}`;
+    const raw = affixedIdentifier(dataSource, '', '_Bulk');
+    const credRaw = credentialName
+        ? affixedIdentifier(credentialName, '', '_Bulk')
+        : affixedIdentifier(dataSource, 'cred_', '_Bulk');
     return [escapeIdentifier(raw), quoteLiteral(raw), escapeIdentifier(credRaw)];
+}
+
+/** SQL Server's maximum identifier length (`sysname`). */
+export const MAX_IDENTIFIER_LENGTH = 128;
+
+/**
+ * Add *prefix* and *suffix* to a raw (unescaped) identifier, truncating the
+ * base so the result never exceeds {@link MAX_IDENTIFIER_LENGTH} characters.
+ * A base that is already 128 characters long would otherwise yield a derived
+ * name SQL Server rejects. Truncation never splits a surrogate pair.
+ */
+export function affixedIdentifier(base: string, prefix: string, suffix: string): string {
+    const budget = MAX_IDENTIFIER_LENGTH - prefix.length - suffix.length;
+    let kept = '';
+    for (const character of String(base)) {
+        if (kept.length + character.length > budget) {
+            break;
+        }
+        kept += character;
+    }
+    return `${prefix}${kept}${suffix}`;
 }
 
 /** Raised when a schema contains two columns that collide under SQL collation. */
