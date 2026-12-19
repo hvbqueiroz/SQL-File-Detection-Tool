@@ -2193,6 +2193,10 @@ export class UiController {
             return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
         }));
         const urlRoot = roots.size > 1 ? common : undefined;
+        // Files on different drives or shares have no shared layout below one
+        // storage URL, so they all keep placeholders rather than some pointing
+        // at a guessed blob (and mismatching the others' data source).
+        const noSharedLayout = roots.size > 1 && common === null;
         const plans = entries.map(({ metadata, file }) => {
             const matched = this.matchingSettings(this.store.settingsFor(file), metadata);
             const stored = matched.settings.tableName;
@@ -2208,10 +2212,12 @@ export class UiController {
             schemaName: plan.matched.settings.schemaName || 'dbo',
             derivedName: plan.derived,
             explicitName: plan.explicit,
-            relativeDirectory: path
-                .relative(common, path.dirname(plan.file.absolutePath))
-                .split(path.sep)
-                .join('/'),
+            relativeDirectory: common === null
+                ? undefined
+                : path
+                    .relative(common, path.dirname(plan.file.absolutePath))
+                    .split(path.sep)
+                    .join('/'),
         })));
 
         const ledger = createPrerequisiteLedger();
@@ -2248,10 +2254,10 @@ export class UiController {
                 parserOverrides: { ...settings.parserOverrides },
                 authMethod: state.authMethod || null,
                 targetPlatform: state.platform,
-                storageUrl: exportStorageUrl(state.storageUrl, plan.file, {
+                storageUrl: noSharedLayout ? null : exportStorageUrl(state.storageUrl, plan.file, {
                     selectedPath,
                     isFolder: state.azureFolderPreview !== null,
-                    root: urlRoot,
+                    root: urlRoot ?? undefined,
                 }),
                 dataSourceType: state.dataSourceType,
             }), ledger, label);

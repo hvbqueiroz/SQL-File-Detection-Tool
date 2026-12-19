@@ -18,8 +18,12 @@ import * as path from 'path';
 import { affixedIdentifier, cleanIdentifier, splitGoBatches, sqlComment } from './escaping';
 import { deduplicateSharedPrerequisites } from './generator';
 
-/** The deepest directory containing every directory in *directories*. */
-export function commonDirectory(directories: readonly string[]): string {
+/**
+ * The deepest directory containing every directory in *directories*, or null
+ * when they share no root (different Windows drives or UNC shares), where no
+ * relative layout between them exists.
+ */
+export function commonDirectory(directories: readonly string[]): string | null {
     const caseInsensitive = process.platform === 'win32';
     const split = directories.map((directory) => path.resolve(directory).split(path.sep));
     const first = split[0] ?? [];
@@ -36,6 +40,11 @@ export function commonDirectory(directories: readonly string[]): string {
         }
         length = shared;
     }
+    // A UNC root is `\\server\share`, i.e. the first four split parts.
+    const unc = first.length > 1 && first[0] === '' && first[1] === '';
+    if (length === 0 || (unc && length < 4)) {
+        return null;
+    }
     const common = first.slice(0, length).join(path.sep);
     return common === '' || common.endsWith(':') ? `${common}${path.sep}` : common;
 }
@@ -48,11 +57,13 @@ export function commonDirectory(directories: readonly string[]): string {
  * (`abs://container@host/`) are folders and are not rootless.
  */
 export function isRootlessStorageUrl(urlWithoutQuery: string): boolean {
-    const match = /^[a-z][a-z0-9+.-]*:\/\/([^/]+)(\/.*)?$/i.exec(urlWithoutQuery);
+    // Only HTTP endpoints name the container in the path; s3://bucket/,
+    // azure://container/ and abs://container@host/ carry it in the authority.
+    const match = /^https?:\/\/([^/]+)(\/.*)?$/i.exec(urlWithoutQuery);
     if (!match) {
         return false;
     }
-    return !match[1]!.includes('@') && (match[2] ?? '').replace(/\/+$/, '') === '';
+    return (match[2] ?? '').replace(/\/+$/, '') === '';
 }
 
 /** SQL Server's `sysname` limit. */

@@ -422,10 +422,16 @@ export class NativeAnalysisService {
             typeof entry.metadata.file_path === 'string' && entry.metadata.file_path
                 ? entry.metadata.file_path
                 : null;
-        const located = entries.map(filePathOf);
-        const common = located.length > 0 && located.every((value) => value !== null)
+        // Layout comes from every requested file, so skipping a failed one never
+        // shifts the common directory or makes a shared file URL look like the
+        // lone entry's own.
+        const located = request.entries.map(filePathOf);
+        const allLocated = located.length > 0 && located.every((value) => value !== null);
+        const common = allLocated
             ? commonDirectory(located.map((value) => path.dirname(value!)))
             : null;
+        // Paths on different drives or shares have no layout below one URL.
+        const noSharedLayout = allLocated && common === null && request.entries.length > 1;
         const relativeOf = (entry: ExportEntry): string | null => {
             const filePath = filePathOf(entry);
             return common !== null && filePath !== null ? path.relative(common, filePath) : null;
@@ -455,15 +461,15 @@ export class NativeAnalysisService {
             if (entry.storageUrl !== undefined) {
                 return entry.storageUrl;
             }
-            if (sharedUrl === null) {
+            if (sharedUrl === null || noSharedLayout) {
                 return null;
             }
             if (!sharedIsFolder) {
-                return entries.length === 1 && !isRootlessStorageUrl(sharedHead) ? sharedUrl : null;
+                return request.entries.length === 1 && !isRootlessStorageUrl(sharedHead) ? sharedUrl : null;
             }
             const fileType = String(entry.metadata.file_type ?? '').toLowerCase();
             const directoryTable = fileType === 'delta' || fileType === 'iceberg';
-            if (directoryTable && entries.length === 1) {
+            if (directoryTable && request.entries.length === 1) {
                 return sharedUrl;
             }
             const name = relativeOf(entry)

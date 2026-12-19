@@ -2758,6 +2758,9 @@ test('export storage URLs are derived per file and fall back to placeholders whe
         exportStorageUrl('abs://c@a.blob.core.windows.net/', at('b.csv'), folder),
         'abs://c@a.blob.core.windows.net/b.csv',
     );
+    // Bucket and container roots carry the container in the authority.
+    assert.equal(exportStorageUrl('s3://sales-data/', at('b.csv'), folder), 's3://sales-data/b.csv');
+    assert.equal(exportStorageUrl('azure://container/', at('b.csv'), folder), 'azure://container/b.csv');
 
     // A file URL names the selected file: siblings are resolved from its
     // directory, never by re-appending the root-relative folder.

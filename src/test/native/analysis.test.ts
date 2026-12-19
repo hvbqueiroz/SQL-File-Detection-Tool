@@ -30,6 +30,7 @@ import { generateBulkInsert, generateCreateTable } from '../../native/sql/genera
 import { generateOpenjsonColumns } from '../../native/sql/generatorHelpers';
 import {
     assignExportTableNames,
+    commonDirectory,
     createPrerequisiteLedger,
     deduplicateExportPrerequisites,
 } from '../../native/sql/multiFileExport';
@@ -280,6 +281,15 @@ describe('malformed, truncated and hostile input', () => {
     it('omits the invalid-line count from clean NDJSON', async () => {
         await write('clean.ndjson', '{"a":1}\n{"a":3}\n');
         const metadata = await analyzeTemp('clean.ndjson');
+        assert.strictEqual('json_invalid_lines' in metadata, false);
+        assert.strictEqual('json_blank_lines' in metadata, false);
+    });
+
+    it('records blank and whitespace-only NDJSON lines for the SQL guard', async () => {
+        await write('blank.ndjson', '{"a":1}\r\n\r\n\t\r\n{"a":3}\r\n');
+        const metadata = await analyzeTemp('blank.ndjson');
+        assert.strictEqual(metadata.row_count, 2);
+        assert.strictEqual(metadata.json_blank_lines, 2);
         assert.strictEqual('json_invalid_lines' in metadata, false);
     });
 
@@ -992,7 +1002,12 @@ describe('service facade', () => {
             ...csv,
             file_path: path.join(REPO_ROOT, 'exports', folder, 'sales_scalars.csv'),
         });
-        const broken: typeof csv = { ...csv, file_name: 'broken.parquet', file_type: 'parquet', error: 'Corrupt footer' };
+        const broken: typeof csv = {
+            ...at('west'),
+            file_name: 'broken.parquet',
+            file_type: 'parquet',
+            error: 'Corrupt footer',
+        };
         const script = service.generateMultiFileScript({
             entries: [{ metadata: at('north') }, { metadata: at('south') }, { metadata: broken }],
             storageUrl: 'https://acct.blob.core.windows.net/c/data/',
@@ -1012,6 +1027,22 @@ describe('service facade', () => {
         });
         assert.doesNotMatch(bare, /sales_scalars\.csv@acct/);
         assert.doesNotMatch(bare, /CONFLICT/);
+
+        // A failed file still counts toward the layout: the good file keeps
+        // its subfolder and never inherits a URL naming the failed one.
+        const failedSouth: typeof csv = { ...at('south'), error: 'failed' };
+        const layout = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: failedSouth }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/data/',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(layout, /FROM 'data\/north\/sales_scalars\.csv'/);
+        const named = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: failedSouth }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/data/south/sales_scalars.csv',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.doesNotMatch(named, /FROM 'data\/south\/sales_scalars\.csv'/);
     });
 
     it('points each external table at its own file below a shared folder URL', async () => {
@@ -1036,6 +1067,15 @@ describe('service facade', () => {
 });
 
 describe('multi-file export helpers', () => {
+    it('has no common directory across Windows drives or UNC shares', () => {
+        if (process.platform !== 'win32') {
+            return;
+        }
+        assert.equal(commonDirectory(['C:\\north', 'D:\\south']), null);
+        assert.equal(commonDirectory(['\\\\a\\one\\x', '\\\\a\\two\\y']), null);
+        assert.equal(commonDirectory(['C:\\data\\north', 'C:\\data\\south']), 'C:\\data');
+    });
+
     it('reserves the truncated external table name of long explicit names', () => {
         const long = 'x'.repeat(124);
         const assignments = assignExportTableNames([

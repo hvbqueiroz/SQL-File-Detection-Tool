@@ -141,6 +141,11 @@ export interface FileMetadata {
      * a line-by-line OPENJSON load will fail on those lines.
      */
     json_invalid_lines?: number;
+    /**
+     * Blank or whitespace-only NDJSON lines skipped during analysis. Present
+     * only when > 0; row-framed OPENJSON reads must skip them as well.
+     */
+    json_blank_lines?: number;
     analysis_truncated?: boolean;
     /** Caller-supplied explicit SQL types keyed by column name. */
     sql_type_overrides?: Record<string, string>;

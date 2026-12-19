@@ -1746,9 +1746,9 @@ export function generateJsonFunctions(
         lines.push(...jsonRowFrameOptions(metadata, 4, '0x0a'));
         lines.push(
             ') WITH (json_doc NVARCHAR(MAX)) AS [src]  -- LF: one document per line',
-            // Blank lines come back as NULL (or a lone CR for CRLF files) and
+            // Blank lines come back as NULL (or only CR/TAB characters) and
             // would violate the NOT NULL staging column (error 515).
-            "WHERE LTRIM(RTRIM(REPLACE([src].json_doc, CHAR(13), N''))) <> N'';",
+            "WHERE LTRIM(RTRIM(REPLACE(REPLACE([src].json_doc, CHAR(13), N''), CHAR(9), N''))) <> N'';",
             '',
             '-- The demos below work on one document at a time, so they use a',
             '-- single line. Concatenated NDJSON is not one document.',
@@ -1825,9 +1825,9 @@ export function generateJsonFunctions(
                     + "REPLACE([value], CHAR(13), N''), N',') + N']'",
                 'FROM STRING_SPLIT(@json, CHAR(10))',
                 skipMalformed
-                    ? "WHERE LTRIM(RTRIM(REPLACE([value], CHAR(13), N''))) <> N''\n"
+                    ? "WHERE LTRIM(RTRIM(REPLACE(REPLACE([value], CHAR(13), N''), CHAR(9), N''))) <> N''\n"
                         + "  AND ISJSON(REPLACE([value], CHAR(13), N'')) = 1;"
-                    : "WHERE LTRIM(RTRIM(REPLACE([value], CHAR(13), N''))) <> N'';",
+                    : "WHERE LTRIM(RTRIM(REPLACE(REPLACE([value], CHAR(13), N''), CHAR(9), N''))) <> N'';",
                 '',
             );
         }

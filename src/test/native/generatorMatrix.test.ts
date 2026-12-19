@@ -1652,6 +1652,12 @@ describe('review round 1 regressions', () => {
             storageUrl: ndjsonUrl,
         });
         assert.match(openrowset, /CROSS APPLY OPENJSON\(CASE WHEN ISJSON\(\[src\]\.doc\) = 1 THEN \[src\]\.doc END\)/);
+        const blank = generateOpenrowset({ ...jsonDocMetadata('ndjson'), json_blank_lines: 1 }, {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: ndjsonUrl,
+        });
+        assert.match(blank, /CROSS APPLY OPENJSON\(CASE WHEN ISJSON\(\[src\]\.doc\) = 1 THEN \[src\]\.doc END\)/);
+        assert.match(functions, /REPLACE\(REPLACE\(\[src\]\.json_doc, CHAR\(13\), N''\), CHAR\(9\), N''\)/);
     });
 
     it('expands nested values from the root of a single-object document', () => {
@@ -1839,7 +1845,7 @@ describe('review round 2 regressions', () => {
         const staging = sql.slice(sql.indexOf('INSERT INTO @ndjson'), sql.indexOf('DECLARE @json'));
         assert.match(
             staging,
-            /AS \[src\] {2}-- LF: one document per line\nWHERE LTRIM\(RTRIM\(REPLACE\(\[src\]\.json_doc, CHAR\(13\), N''\)\)\) <> N'';/,
+            /AS \[src\] {2}-- LF: one document per line\nWHERE LTRIM\(RTRIM\(REPLACE\(REPLACE\(\[src\]\.json_doc, CHAR\(13\), N''\), CHAR\(9\), N''\)\)\) <> N'';/,
         );
         assert.match(sql, /SELECT TOP \(1\) @json = json_doc FROM @ndjson WHERE ISJSON\(json_doc\) = 1;/);
         const insert = sql.slice(sql.indexOf('INSERT INTO [dbo]'));
@@ -1854,7 +1860,7 @@ describe('review round 2 regressions', () => {
         });
         assert.match(
             dirty,
-            /FROM STRING_SPLIT\(@json, CHAR\(10\)\)\nWHERE LTRIM\(RTRIM\(REPLACE\(\[value\], CHAR\(13\), N''\)\)\) <> N''\n {2}AND ISJSON\(REPLACE\(\[value\], CHAR\(13\), N''\)\) = 1;/,
+            /FROM STRING_SPLIT\(@json, CHAR\(10\)\)\nWHERE LTRIM\(RTRIM\(REPLACE\(REPLACE\(\[value\], CHAR\(13\), N''\), CHAR\(9\), N''\)\)\) <> N''\n {2}AND ISJSON\(REPLACE\(\[value\], CHAR\(13\), N''\)\) = 1;/,
         );
     });
 

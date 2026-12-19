@@ -240,13 +240,13 @@ export function csvReaderOptions(
 /**
  * The per-line document handed to OPENJSON when reading NDJSON row by row.
  *
- * When analysis skipped malformed lines, OPENJSON would otherwise fail on the
- * first one. `OPENJSON(NULL)` returns no rows, and a CASE expression (unlike a
+ * When analysis skipped malformed or blank lines, OPENJSON would otherwise
+ * fail on the first one. `OPENJSON(NULL)` returns no rows, and a CASE expression (unlike a
  * WHERE filter) cannot be reordered after the parse by the optimizer.
  */
 export function ndjsonDocument(metadata: GeneratorMetadata, expression: string): string {
-    const invalid = metadata.json_invalid_lines;
-    return metadata.json_format === 'ndjson' && typeof invalid === 'number' && invalid > 0
+    const skipped = (metadata.json_invalid_lines ?? 0) + (metadata.json_blank_lines ?? 0);
+    return metadata.json_format === 'ndjson' && Number.isFinite(skipped) && skipped > 0
         ? `CASE WHEN ISJSON(${expression}) = 1 THEN ${expression} END`
         : expression;
 }
