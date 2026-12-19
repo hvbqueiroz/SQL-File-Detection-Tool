@@ -1227,11 +1227,17 @@ export class UiController {
         this.remoteCopy = undefined;
         if (running) {
             this.cancelAnalysis();
+        } else {
+            // A preview re-read may still hold the copy open; stop it first.
+            this.generation += 1;
+            this.tokenSource?.cancel();
+            this.tokenSource = undefined;
         }
         if (copy) {
             this.trackCleanup(removeRemoteCopy(copy.directory));
             this.rawMetadata = null;
         }
+        const busy = running !== undefined || this.store.state.busy;
         this.store.update({
             metadata: null,
             preview: null,
@@ -1239,7 +1245,7 @@ export class UiController {
             recommendedSqlTypes: {},
             limitation: null,
             lastAnalysisMs: null,
-            ...(running ? this.idleProgress() : {}),
+            ...(busy ? this.idleProgress() : {}),
         });
         return true;
     }
