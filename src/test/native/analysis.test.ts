@@ -17,6 +17,7 @@ import { after, before, describe, it } from 'node:test';
 import type { SchemaTree } from 'hyparquet' with { 'resolution-mode': 'import' };
 
 import { buildCompressors, parquetTypeName } from '../../native/analysis/parquet';
+import { currentIcebergSchema } from '../../native/analysis/iceberg';
 import { SimpleCancellationTokenSource } from '../../native/cancellation';
 import { CancellationError, LimitExceededError } from '../../native/errors';
 import {
@@ -320,6 +321,40 @@ describe('malformed, truncated and hostile input', () => {
         assert.match(metadata.error ?? '', /column limit/);
     });
 
+    it('skips empty styled cells beyond the column limit but rejects real values there', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { zipSync, strToU8 } = require('fflate') as {
+            zipSync(files: Record<string, Uint8Array>): Uint8Array;
+            strToU8(text: string): Uint8Array;
+        };
+        const writeSheet = async (name: string, rows: string): Promise<void> => {
+            await write(name, Buffer.from(zipSync({
+                'xl/workbook.xml': strToU8(
+                    '<workbook><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+                ),
+                'xl/_rels/workbook.xml.rels': strToU8(
+                    '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+                ),
+                'xl/worksheets/sheet1.xml': strToU8(`<worksheet><sheetData>${rows}</sheetData></worksheet>`),
+            })));
+        };
+        const cell = (ref: string, text: string): string =>
+            `<c r="${ref}" t="inlineStr"><is><t>${text}</t></is></c>`;
+
+        await writeSheet(
+            'styled.xlsx',
+            `<row r="1">${cell('A1', 'a')}${cell('B1', 'b')}<c r="XFD1" s="3"/></row>` +
+            `<row r="2">${cell('A2', 'x')}${cell('B2', 'y')}<c r="XFD2" s="3"/></row>`,
+        );
+        const styled = await analyzeTemp('styled.xlsx');
+        assert.strictEqual(styled.error, undefined);
+        assert.strictEqual(styled.column_count, 2);
+
+        // Column 5000 (`GJH`) is past the 4096-column analysis limit.
+        await writeSheet('value-past-limit.xlsx', `<row r="1">${cell('A1', 'a')}${cell('GJH1', 'z')}</row>`);
+        assert.match((await analyzeTemp('value-past-limit.xlsx')).error ?? '', /column limit/);
+    });
+
     it('subtracts Delta deletion-vector cardinality from the row count', async () => {
         const schemaString = JSON.stringify({
             type: 'struct',
@@ -342,6 +377,46 @@ describe('malformed, truncated and hostile input', () => {
         assert.strictEqual((await analyzeTemp('dv_delta')).row_count, 12);
         await writeTable('dv_unknown_delta', { storageType: 'u', pathOrInlineDv: 'x' });
         assert.strictEqual((await analyzeTemp('dv_unknown_delta')).row_count, null);
+    });
+
+    it('does not let a deletion-vector update remove the new file state in either order', async () => {
+        const schemaString = JSON.stringify({
+            type: 'struct',
+            fields: [{ name: 'id', type: 'long', nullable: true, metadata: {} }],
+        });
+        const stats = JSON.stringify({ numRecords: 100 });
+        const oldDv = { storageType: 'u', pathOrInlineDv: 'old', offset: 1, sizeInBytes: 1, cardinality: 5 };
+        const newDv = { storageType: 'u', pathOrInlineDv: 'new', offset: 1, sizeInBytes: 1, cardinality: 10 };
+        const add = { add: { path: 'a.parquet', stats, deletionVector: newDv } };
+        const remove = { remove: { path: 'a.parquet', deletionVector: oldDv } };
+        for (const [name, update] of [['dv_add_first', [add, remove]], ['dv_remove_first', [remove, add]]] as const) {
+            const logDir = path.join(root, name, '_delta_log');
+            await fs.promises.mkdir(logDir, { recursive: true });
+            const lines = (actions: unknown[]): string => actions.map((a) => JSON.stringify(a)).join('\n') + '\n';
+            await fs.promises.writeFile(path.join(logDir, '00000000000000000000.json'), lines([
+                { metaData: { id: 'x', format: { provider: 'parquet' }, schemaString, partitionColumns: [] } },
+                { add: { path: 'a.parquet', stats, deletionVector: oldDv } },
+            ]));
+            await fs.promises.writeFile(path.join(logDir, '00000000000000000001.json'), lines([...update]));
+            assert.strictEqual((await analyzeTemp(name)).row_count, 90, name);
+        }
+    });
+
+    it('prefers the current Iceberg schema over the deprecated v1 schema field', () => {
+        const field = (name: string): unknown => ({ id: 1, name, required: false, type: 'long' });
+        const metadata = {
+            schema: { 'schema-id': 0, type: 'struct', fields: [field('stale')] },
+            schemas: [
+                { 'schema-id': 0, type: 'struct', fields: [field('stale')] },
+                { 'schema-id': 1, type: 'struct', fields: [field('current')] },
+            ],
+            'current-schema-id': 1,
+        };
+        assert.strictEqual(currentIcebergSchema(metadata)['schema-id'], 1);
+        const { 'current-schema-id': _unused, ...withoutCurrent } = metadata;
+        void _unused;
+        assert.strictEqual(currentIcebergSchema(withoutCurrent)['schema-id'], 1);
+        assert.strictEqual(currentIcebergSchema({ schema: metadata.schema })['schema-id'], 0);
     });
 
     it('infers exact CSV numerics without rounding boundary values', async () => {

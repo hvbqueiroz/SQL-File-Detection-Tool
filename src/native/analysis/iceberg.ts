@@ -127,19 +127,17 @@ type JsonObject = Record<string, unknown>;
 
 /** Return the schema identified by `current-schema-id`. */
 export function currentIcebergSchema(metadata: JsonObject): JsonObject {
-    const direct = metadata.schema;
-    if (direct !== null && typeof direct === 'object' && !Array.isArray(direct)) {
-        return direct as JsonObject;
-    }
     const schemas = Array.isArray(metadata.schemas)
         ? (metadata.schemas.filter(
             (entry) => entry !== null && typeof entry === 'object' && !Array.isArray(entry),
         ) as JsonObject[])
         : [];
     const currentSchemaId = metadata['current-schema-id'];
-    for (const schema of schemas) {
-        if (schema['schema-id'] === currentSchemaId) {
-            return schema;
+    if (currentSchemaId !== undefined) {
+        for (const schema of schemas) {
+            if (schema['schema-id'] === currentSchemaId) {
+                return schema;
+            }
         }
     }
     if (schemas.length > 0) {
@@ -148,6 +146,11 @@ export function currentIcebergSchema(metadata: JsonObject): JsonObject {
             const id = typeof schema['schema-id'] === 'number' ? (schema['schema-id'] as number) : -1;
             return id > bestId ? schema : best;
         });
+    }
+    // Deprecated v1 single-schema field, only used when `schemas` is absent.
+    const direct = metadata.schema;
+    if (direct !== null && typeof direct === 'object' && !Array.isArray(direct)) {
+        return direct as JsonObject;
     }
     return {};
 }
