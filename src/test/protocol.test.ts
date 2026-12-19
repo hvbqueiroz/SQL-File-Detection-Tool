@@ -130,6 +130,7 @@ test('Azure browser actions accept only bounded opaque selections', () => {
         'azureBrowserLoadMore',
         'azureBrowserUseSelectedFile',
         'azureBrowserUseCurrentFolder',
+        'analyzeRemoteFile',
     ] as const) {
         assert.deepEqual(parseWebviewRequest({ type, accessToken: 'must-be-dropped' }), {
             type,

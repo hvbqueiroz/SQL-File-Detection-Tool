@@ -1077,6 +1077,23 @@ thead th {
   margin-top: 10px;
 }
 
+.remote-schema-state.analyzed {
+  border-color: var(--vscode-focusBorder, var(--vscode-panel-border));
+  background: var(--vscode-editor-background);
+}
+
+.remote-schema-state.analyzed h3 {
+  color: var(--vscode-foreground);
+}
+
+.remote-analyze-action {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 .connector-summary {
   margin: 10px 0 0;
   color: var(--vscode-descriptionForeground);

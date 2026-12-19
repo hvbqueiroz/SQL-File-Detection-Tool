@@ -981,7 +981,7 @@
                     'p',
                     null,
                     selectedEntry.supported
-                        ? 'Use this remote location in Storage SQL. The extension does not download or analyze its bytes.'
+                        ? 'Use this remote location in Storage SQL. Selecting it does not download its bytes; for public containers you can then choose Analyze remote file to inspect a size-limited copy.'
                         : 'This file format is not supported as a SQL source.',
                 ),
             );
@@ -1344,11 +1344,14 @@
             container.appendChild(scroll);
             return;
         }
-        if (!state.selectedFileId) {
+        if (!state.selectedFileId && !(state.sourceMode === 'azure' && state.metadata)) {
             const start = element('div', 'start-state');
             start.appendChild(
                 element('p', 'empty', 'Select a file, folder, or URL to begin.'),
             );
+            if (state.remoteAnalyzable) {
+                start.appendChild(renderAnalyzeRemoteAction());
+            }
             container.appendChild(start);
             return;
         }
@@ -1425,11 +1428,14 @@
             );
             return;
         }
+        const remoteCopy = !state.selectedFileId;
         container.appendChild(
             element(
                 'p',
                 'help',
-                'Recommended SQL types are generated from the detected schema. Edit a value to customize the generated SQL.',
+                remoteCopy
+                    ? 'Recommended SQL types are generated from the schema of the downloaded remote copy.'
+                    : 'Recommended SQL types are generated from the detected schema. Edit a value to customize the generated SQL.',
             ),
         );
 
@@ -1453,7 +1459,8 @@
             const input = row.querySelector('.override-input');
             input.dataset.edit = 'override';
             input.dataset.column = field[0];
-            input.dataset.fileId = state.selectedFileId;
+            input.dataset.fileId = state.selectedFileId || '';
+            input.readOnly = remoteCopy;
             input.setAttribute('aria-label', 'SQL type for ' + field[0]);
             input.value = editable(
                 'override:' + field[0],
@@ -1740,6 +1747,21 @@
         return button;
     }
 
+    function renderAnalyzeRemoteAction() {
+        const wrapper = element('div', 'remote-analyze-action');
+        const button = actionButton('Analyze remote file', 'analyzeRemoteFile', 'btn primary');
+        button.disabled = !!state.busy;
+        wrapper.appendChild(button);
+        wrapper.appendChild(
+            element(
+                'span',
+                'help',
+                'Downloads a size-limited copy (up to 256 MiB) anonymously from a public container for metadata, schema, and preview. Private storage: download the file and analyze it locally.',
+            ),
+        );
+        return wrapper;
+    }
+
     function renderStorageSource() {
         const step = wizardStep(
             '1',
@@ -2001,21 +2023,24 @@
         steps.appendChild(sourceStep);
 
         if (state.remoteSchema) {
+            const analyzed = state.remoteSchema.status === 'analyzed';
             const schemaState = element(
                 'section',
                 'remote-schema-state'
                     + (state.remoteSchema.status === 'format_required'
                         ? ' blocking'
-                        : ''),
+                        : analyzed ? ' analyzed' : ''),
             );
-            schemaState.setAttribute('role', 'alert');
+            schemaState.setAttribute('role', analyzed ? 'status' : 'alert');
             schemaState.appendChild(
                 element(
                     'h3',
                     null,
                     state.remoteSchema.status === 'format_required'
                         ? 'Format selection required'
-                        : 'Remote schema has not been analyzed',
+                        : analyzed
+                            ? 'Remote schema analyzed from a downloaded copy'
+                            : 'Remote schema has not been analyzed',
                 ),
             );
             schemaState.appendChild(element('p', null, state.remoteSchema.message));
@@ -2025,9 +2050,14 @@
                     'remote-schema-impact',
                     state.remoteSchema.status === 'format_required'
                         ? 'SQL generation is blocked to prevent a mixed-folder guess.'
-                        : 'Generated schema-bound SQL contains a placeholder column and is not ready to execute until you replace it with the real schema.',
+                        : analyzed
+                            ? 'Review the detected columns in Schema and Preview. The copy is deleted when you choose another location.'
+                            : 'Generated schema-bound SQL contains a placeholder column and is not ready to execute until you replace it with the real schema.',
                 ),
             );
+            if (state.remoteAnalyzable && !analyzed) {
+                schemaState.appendChild(renderAnalyzeRemoteAction());
+            }
             if (state.remoteSchema.formats.length > 1) {
                 schemaState.appendChild(
                     selectControl(

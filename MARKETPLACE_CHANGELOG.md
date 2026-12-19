@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 1.1.26
+
+### Added
+
+- **Analyze remote file** previews a public Azure CSV, text, JSON, or Parquet
+  file (up to 256 MiB) from a temporary copy, filling Metadata, Schema, and
+  Preview while the SQL keeps using the storage URL. Private containers are
+  not supported yet.
+
 ## 1.1.25
 
 ### Changed

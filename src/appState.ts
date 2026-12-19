@@ -102,6 +102,7 @@ function initialSnapshot(options: AppStateOptions): AppStateSnapshot {
         storageUrl: '',
         azureFolderPreview: null,
         remoteSchema: null,
+        remoteAnalyzable: false,
         sourceKind: 'local',
         folderProfile: null,
         quickAnalyze: {
