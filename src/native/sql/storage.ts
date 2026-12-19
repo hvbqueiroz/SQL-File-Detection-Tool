@@ -62,12 +62,38 @@ function fallbackFileName(fileName: string): string {
 }
 
 /**
+ * Decode each percent-encoded segment of a URL path.
+ *
+ * Storage URLs carry real URLs whose segments are percent-encoded
+ * (`my%20file%231.csv`), while `BULK` / `LOCATION` paths name the stored
+ * object itself (`my file#1.csv`). A segment with a malformed `%` sequence is
+ * kept exactly as written rather than half-decoded.
+ */
+export function decodeUrlPath(path: string): string {
+    return path
+        .split('/')
+        .map((segment) => {
+            if (!segment.includes('%')) {
+                return segment;
+            }
+            try {
+                return decodeURIComponent(segment);
+            } catch {
+                return segment;
+            }
+        })
+        .join('/');
+}
+
+/**
  * Point a folder URL (`.../folder/`) at the file for single-file readers.
  *
  * The storage parsers strip trailing slashes, so a folder URL would otherwise
  * yield the folder itself as the path of a `BULK INSERT` or `SINGLE_CLOB`
  * read, which needs exactly one file. URLs that already name a file are
- * returned unchanged; any query string or fragment is preserved.
+ * returned unchanged; any query string or fragment is preserved. The raw file
+ * name is percent-encoded as one path segment, so `a#b.json` cannot turn into
+ * a fragment and the parsers decode it back to the stored name.
  */
 export function singleFileStorageUrl(
     storageUrl: string | null | undefined,
@@ -86,7 +112,9 @@ export function singleFileStorageUrl(
     if (name === '' || !/[\\/]$/.test(head) || parsed.path.replace(/\/+$/, '') === '') {
         return value;
     }
-    return `${head}${name}${value.slice(suffixStart)}`;
+    // A local or UNC folder takes the name verbatim; only URLs are encoded.
+    const segment = parsed.scheme.length > 1 ? encodeURIComponent(name) : name;
+    return `${head}${segment}${value.slice(suffixStart)}`;
 }
 
 const S3_SCHEMES: ReadonlySet<string> = new Set(['s3']);
@@ -309,7 +337,7 @@ export function sqlServerStorageParts(
     const parsed = urlparse(normalized);
     const scheme = parsed.scheme;
     let host = parsed.netloc;
-    const path = parsed.path.replace(/^\/+|\/+$/g, '');
+    const path = decodeUrlPath(parsed.path.replace(/^\/+|\/+$/g, ''));
 
     const schemeMap: Record<string, string> = {
         abs: is2019 ? 'wasbs' : 'abs',
@@ -404,7 +432,7 @@ export function parseAzureStorageUrl(
     const parsed = urlparse(normalized);
     const scheme = parsed.scheme;
     const host = parsed.netloc;
-    const path = parsed.path.replace(/^\/+|\/+$/g, '');
+    const path = decodeUrlPath(parsed.path.replace(/^\/+|\/+$/g, ''));
 
     const hostname = authorityHostname(host);
     const validSchemeHost =
@@ -507,7 +535,7 @@ export function fabricOnelakeParts(
     const parsed = urlparse(normalized);
     const scheme = parsed.scheme;
     const host = parsed.netloc;
-    const path = parsed.path.replace(/^\/+|\/+$/g, '');
+    const path = decodeUrlPath(parsed.path.replace(/^\/+|\/+$/g, ''));
 
     if (
         (scheme === 'abfs' || scheme === 'abfss')

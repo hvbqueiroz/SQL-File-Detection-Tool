@@ -14,6 +14,7 @@
 import type { GeneratorMetadata, SchemaField, TargetPlatform } from '../types';
 import { TARGET_TABLE_MAX_COLUMNS } from '../limits';
 import {
+    affixedIdentifier,
     escapeIdentifier,
     padRight,
     quoteJsonPath,
@@ -647,34 +648,50 @@ function shortHash(value: string): string {
  * a multi-file script define one format and silently reuse it for the other.
  * The common comma / double-quote / header / UTF-8 layout keeps the plain
  * `ff_csv_format`; any other delimited layout gets a short deterministic
- * suffix derived from its effective options.
+ * suffix derived from its effective options. The type is the effective one
+ * (parser overrides included), and compressed columnar formats are suffixed
+ * the same way when their DATA_COMPRESSION differs from the writer default.
  */
 export function defaultExternalFormatName(metadata: GeneratorMetadata): string {
-    const fileType = stringOr(metadata.file_type, 'csv');
+    const fileType = stringOr(
+        metadata.parser_overrides?.format ?? metadata.file_type,
+        'csv',
+    );
     const base = `ff_${fileType}_format`;
     const config = determineFormatConfig(metadata);
-    if (fileType !== 'csv' || config.format_type !== 'DELIMITEDTEXT') {
-        return base;
+    let key: string | null = null;
+    if (fileType === 'csv' && config.format_type === 'DELIMITEDTEXT') {
+        const canonical =
+            config.field_terminator === ',' &&
+            config.string_delimiter === '"' &&
+            config.first_row === 2 &&
+            config.encoding === 'UTF8' &&
+            config.date_format === null &&
+            !config.use_type_default;
+        if (!canonical) {
+            key = JSON.stringify([
+                config.field_terminator,
+                config.string_delimiter,
+                config.first_row,
+                config.encoding,
+                config.date_format,
+                config.use_type_default,
+            ]);
+        }
+    } else if (config.format_type === 'DELIMITEDTEXT') {
+        if (config.encoding !== 'UTF8') {
+            key = JSON.stringify([config.format_type, config.field_terminator, config.encoding]);
+        }
+    } else if (['PARQUET', 'ORC', 'RCFILE'].includes(config.format_type)) {
+        // Parquet writers default to Snappy; ORC's default ZLIB and an
+        // uncompressed file both map to no DATA_COMPRESSION.
+        const defaultCompression =
+            config.format_type === 'PARQUET' ? COMPRESSION_CODECS.SNAPPY : null;
+        if (config.data_compression !== defaultCompression) {
+            key = JSON.stringify([config.format_type, config.data_compression]);
+        }
     }
-    const canonical =
-        config.field_terminator === ',' &&
-        config.string_delimiter === '"' &&
-        config.first_row === 2 &&
-        config.encoding === 'UTF8' &&
-        config.date_format === null &&
-        !config.use_type_default;
-    if (canonical) {
-        return base;
-    }
-    const key = JSON.stringify([
-        config.field_terminator,
-        config.string_delimiter,
-        config.first_row,
-        config.encoding,
-        config.date_format,
-        config.use_type_default,
-    ]);
-    return `ff_${fileType}_${shortHash(key)}_format`;
+    return key === null ? base : `ff_${fileType}_${shortHash(key)}_format`;
 }
 
 /**
@@ -765,7 +782,7 @@ export function credentialIdentifier(
     dataSource: string,
     credentialName?: string | null,
 ): string {
-    return escapeIdentifier(credentialName || `cred_${dataSource}`);
+    return escapeIdentifier(credentialName || affixedIdentifier(dataSource, 'cred_', ''));
 }
 
 /** Return the master key section, which secret-free methods do not need. */

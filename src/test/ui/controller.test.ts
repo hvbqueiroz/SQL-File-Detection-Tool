@@ -2725,7 +2725,7 @@ test('export all points each table at its own file below the storage folder', as
         await ui.handle({ type: 'exportAllSql' });
         const sql = record.saved[0].content;
         assert.match(sql, /folder\/first\.csv/);
-        assert.match(sql, /folder\/second%20file\.csv/);
+        assert.match(sql, /folder\/second file\.csv/);
         assert.ok(!sql.includes('sig='));
     } finally {
         await ui.dispose();

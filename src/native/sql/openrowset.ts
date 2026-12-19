@@ -26,6 +26,7 @@ import {
     azureBulkStorageParts,
     azureVirtualizationParts,
     fabricOnelakeParts,
+    singleFileStorageUrl,
     sqlServerStorageParts,
     storageUrlKind,
     storageUrlSupportedByPlatform,
@@ -72,9 +73,13 @@ export function generateOpenrowset(
     options: OpenrowsetOptions,
 ): string {
     const targetPlatform = options.targetPlatform;
-    const storageUrl = options.storageUrl ?? null;
-    const dataSource = options.dataSource ?? 'MyDataSource';
     const fileType = stringOr(metadata.file_type, 'csv');
+    // Delta reads the table folder; every other reader needs exactly one file,
+    // so a folder URL is pointed at the analyzed file.
+    const storageUrl = fileType === 'delta'
+        ? options.storageUrl ?? null
+        : singleFileStorageUrl(options.storageUrl, displayFileName(metadata));
+    const dataSource = options.dataSource ?? 'MyDataSource';
     const exceedsColumnLimit = exceedsTargetTableColumnLimit(metadata);
     const wideJson = exceedsColumnLimit && fileType === 'json';
 

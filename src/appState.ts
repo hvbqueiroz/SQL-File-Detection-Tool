@@ -476,6 +476,9 @@ export function quickAnalyzePatch(
                 dataSource: state.dataSource,
                 credentialName: state.credentialName,
                 formatName: state.formatName,
+                metadata: metadata
+                    ? { ...metadata, parser_overrides: { ...state.parserOverrides } }
+                    : null,
                 authMethod: state.authMethod,
                 platform: state.platform,
                 selectedStatement: selected,

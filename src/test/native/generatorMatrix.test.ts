@@ -25,6 +25,14 @@ import {
     resolveTableName,
 } from '../../native/sql/generator';
 import { generateOpenrowset } from '../../native/sql/openrowset';
+import { defaultExternalFormatName } from '../../native/sql/generatorHelpers';
+import {
+    azureBulkStorageParts,
+    azureVirtualizationParts,
+    fabricOnelakeParts,
+    singleFileStorageUrl,
+    sqlServerStorageParts,
+} from '../../native/sql/storage';
 import {
     DEFAULT_TARGET_PLATFORM,
     PLATFORMS,
@@ -1618,7 +1626,7 @@ describe('review round 1 regressions', () => {
             storageUrl: BLOB_URL.replace('orders.json', 'orders.ndjson'),
         });
         assert.match(sql, /DECLARE @ndjson TABLE \(json_doc NVARCHAR\(MAX\) NOT NULL\);/);
-        assert.match(sql, /SELECT TOP \(1\) @json = json_doc FROM @ndjson;/);
+        assert.match(sql, /SELECT TOP \(1\) @json = json_doc FROM @ndjson WHERE ISJSON\(json_doc\) = 1;/);
         const insert = sql.slice(sql.indexOf('INSERT INTO [dbo]'));
         assert.match(insert, /FROM @ndjson AS \[src\]\nCROSS APPLY OPENJSON\(\[src\]\.json_doc\)/);
         assert.doesNotMatch(insert, /FROM OPENJSON\(@json\)/);
@@ -1799,6 +1807,185 @@ describe('review round 1 regressions', () => {
             generateExternalFileFormat(tsv, { targetPlatform: 'sql_server_2022' })
                 .includes(`[${tsvName[1]}]`),
             true,
+        );
+    });
+});
+
+describe('review round 2 regressions', () => {
+    const NDJSON_URL = 'https://acct.blob.core.windows.net/container/folder/events.ndjson';
+
+    function ndjsonMetadata(extra: Partial<GeneratorMetadata> = {}): GeneratorMetadata {
+        return {
+            file_path: 'C:/data/events.ndjson',
+            file_name: 'events.ndjson',
+            file_type: 'json',
+            file_size: 2048,
+            encoding: 'utf-8',
+            json_format: 'ndjson',
+            json_nesting: {},
+            schema: [
+                ['id', 'int64'],
+                ['json_doc', 'string'],
+            ],
+            ...extra,
+        };
+    }
+
+    it('stages remote NDJSON without blank or malformed lines and qualifies the INSERT projection', () => {
+        const sql = generateJsonFunctions(ndjsonMetadata({ json_invalid_lines: 1 }), {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: NDJSON_URL,
+        });
+        const staging = sql.slice(sql.indexOf('INSERT INTO @ndjson'), sql.indexOf('DECLARE @json'));
+        assert.match(
+            staging,
+            /AS \[src\] {2}-- LF: one document per line\nWHERE LTRIM\(RTRIM\(REPLACE\(\[src\]\.json_doc, CHAR\(13\), N''\)\)\) <> N'';/,
+        );
+        assert.match(sql, /SELECT TOP \(1\) @json = json_doc FROM @ndjson WHERE ISJSON\(json_doc\) = 1;/);
+        const insert = sql.slice(sql.indexOf('INSERT INTO [dbo]'));
+        assert.match(insert, /^INSERT INTO \[dbo\]\.\[events\] \(\[id\], \[json_doc\]\)\nSELECT \[j\]\.\[id\], \[j\]\.\[json_doc\]\n/);
+    });
+
+    it('drops malformed lines from the local NDJSON array wrapper', () => {
+        const clean = generateJsonFunctions(ndjsonMetadata(), { targetPlatform: 'sql_server_2022' });
+        assert.doesNotMatch(clean, /AND ISJSON\(/);
+        const dirty = generateJsonFunctions(ndjsonMetadata({ json_invalid_lines: 3 }), {
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(
+            dirty,
+            /FROM STRING_SPLIT\(@json, CHAR\(10\)\)\nWHERE LTRIM\(RTRIM\(REPLACE\(\[value\], CHAR\(13\), N''\)\)\) <> N''\n {2}AND ISJSON\(REPLACE\(\[value\], CHAR\(13\), N''\)\) = 1;/,
+        );
+    });
+
+    it('caps derived ext_ and cred_ names at 128 characters in declarations and references', () => {
+        const longName = 'n'.repeat(128);
+        const all = generateAllStatements(
+            { ...csvMetadata(), file_name: `${longName}.csv`, file_path: `C:/data/${longName}.csv` },
+            {
+                tableName: longName,
+                dataSource: longName,
+                targetPlatform: 'sql_server_2022',
+                storageUrl: STORAGE_URLS.adls,
+            },
+        );
+        const extName = `ext_${'n'.repeat(124)}`;
+        assert.ok(all.create_external_table.includes(`[${extName}]`), all.create_external_table);
+        const setup = generateCredentialSetup({
+            metadata: csvMetadata(),
+            dataSource: longName,
+            targetPlatform: 'sql_server_2022',
+            storageUrl: STORAGE_URLS.adls,
+            authMethod: 'sas',
+        });
+        const credName = `cred_${'n'.repeat(123)}`;
+        assert.match(setup, new RegExp(`CREATE DATABASE SCOPED CREDENTIAL \\[${credName}\\]`));
+        assert.match(setup, new RegExp(`CREDENTIAL = \\[${credName}\\]`));
+        for (const sql of [all.create_external_table, setup]) {
+            for (const match of sql.matchAll(/\[((?:[^\]]|\]\])*)\]/g)) {
+                assert.ok(match[1].length <= 128, match[1]);
+            }
+        }
+    });
+
+    it('points single-file OPENROWSET reads at the file when the storage URL is a folder', () => {
+        const folder = 'https://acct.blob.core.windows.net/container/folder/';
+        const json: GeneratorMetadata = {
+            ...ndjsonMetadata(),
+            json_format: 'array',
+            file_name: 'orders.json',
+            file_path: 'C:/data/orders.json',
+        };
+        const azureJson = generateOpenrowset(json, { targetPlatform: 'azure_sql_db', storageUrl: folder });
+        assert.match(azureJson, /BULK 'folder\/orders\.json'/);
+        assert.doesNotMatch(azureJson, /BULK 'folder'/);
+        const blobCsv = generateOpenrowset(csvMetadata(), {
+            targetPlatform: 'sql_server_2019',
+            storageUrl: folder,
+        });
+        assert.match(blobCsv, new RegExp(`BULK 'folder/${csvMetadata().file_name}'`));
+        const parquet = generateOpenrowset(
+            { ...csvMetadata(), file_type: 'parquet', file_name: 'p.parquet' },
+            { targetPlatform: 'azure_sql_db', storageUrl: folder },
+        );
+        assert.match(parquet, /BULK 'folder\/p\.parquet'/);
+        assert.match(parquet, /BULK 'folder\/\*\.parquet'/);
+        const delta = generateOpenrowset(
+            { ...csvMetadata(), file_type: 'delta', file_name: 'events_delta' },
+            { targetPlatform: 'azure_sql_db', storageUrl: `${folder}events_delta/` },
+        );
+        assert.doesNotMatch(delta, /events_delta\/events_delta/);
+    });
+
+    it('encodes appended file names as one URL segment and decodes them into SQL paths', () => {
+        const folder = 'https://acct.blob.core.windows.net/c/dir/';
+        assert.strictEqual(
+            singleFileStorageUrl(`${folder}?sv=1`, 'a#b 100%é.json'),
+            `${folder}a%23b%20100%25%C3%A9.json?sv=1`,
+        );
+        for (const name of ['a#b.json', 'my file.json', '100%.json', 'café.json']) {
+            const json: GeneratorMetadata = {
+                ...ndjsonMetadata(),
+                json_format: 'array',
+                file_name: name,
+                file_path: `C:/data/${name}`,
+            };
+            const sql = generateOpenrowset(json, { targetPlatform: 'azure_sql_db', storageUrl: folder });
+            assert.ok(sql.includes(`BULK 'dir/${name}'`), `${name}\n${sql}`);
+        }
+        const [, relative] = azureVirtualizationParts(
+            'abfss://c@acct.dfs.core.windows.net/my%20dir/my%20file%231.csv',
+            'x.csv',
+        );
+        assert.strictEqual(relative, 'my dir/my file#1.csv');
+        assert.strictEqual(
+            sqlServerStorageParts('s3://bucket/a%20b/c%2Fd.csv', 'x.csv', 'sql_server_2022')[1],
+            'a b/c/d.csv',
+        );
+        assert.strictEqual(
+            fabricOnelakeParts(
+                'abfss://ws@onelake.dfs.fabric.microsoft.com/lh/Files/my%20file.csv',
+                'x.csv',
+            )[1],
+            'my file.csv',
+        );
+        // A malformed escape is kept as written rather than half-decoded.
+        assert.strictEqual(
+            azureBulkStorageParts('https://acct.blob.core.windows.net/c/bad%zz/ok%20.csv', 'x')[1],
+            'bad%zz/ok .csv',
+        );
+    });
+
+    it('names external file formats from the effective format configuration', () => {
+        const text: GeneratorMetadata = {
+            ...csvMetadata(),
+            file_type: 'text',
+            parser_overrides: { format: 'csv', fieldDelimiter: '|' },
+        };
+        const textSemicolon: GeneratorMetadata = {
+            ...text,
+            parser_overrides: { format: 'csv', fieldDelimiter: ';' },
+        };
+        const pipeName = defaultExternalFormatName(text);
+        assert.match(pipeName, /^ff_csv_[0-9a-f]{8}_format$/);
+        assert.notStrictEqual(pipeName, defaultExternalFormatName(textSemicolon));
+
+        const parquet = (compression: string | null): GeneratorMetadata => ({
+            ...csvMetadata(),
+            file_type: 'parquet',
+            file_name: 'p.parquet',
+            compression,
+        });
+        assert.strictEqual(defaultExternalFormatName(parquet('SNAPPY')), 'ff_parquet_format');
+        const gzip = defaultExternalFormatName(parquet('GZIP'));
+        assert.match(gzip, /^ff_parquet_[0-9a-f]{8}_format$/);
+        assert.notStrictEqual(gzip, defaultExternalFormatName(parquet(null)));
+        const format = generateExternalFileFormat(parquet('GZIP'), { targetPlatform: 'sql_server_2022' });
+        assert.ok(format.includes(`[${gzip}]`), format);
+        assert.match(format, /GzipCodec/);
+        assert.strictEqual(
+            defaultExternalFormatName({ ...csvMetadata(), file_type: 'orc', compression: null }),
+            'ff_orc_format',
         );
     });
 });

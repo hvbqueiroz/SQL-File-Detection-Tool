@@ -1087,7 +1087,7 @@ export function generateExternalTable(
 
     const rawTableName = options.tableName
         ? options.tableName
-        : `ext_${derivedTableName(metadata)}`;
+        : affixedIdentifier(derivedTableName(metadata), 'ext_', '');
     const fileName = stringOr(metadata.file_name, '')
         || baseName(stringOr(metadata.file_path, ''));
     const [, relativePath] = externalSourceParts(
@@ -1745,12 +1745,15 @@ export function generateJsonFunctions(
         );
         lines.push(...jsonRowFrameOptions(metadata, 4, '0x0a'));
         lines.push(
-            ') WITH (json_doc NVARCHAR(MAX)) AS [src];  -- LF: one document per line',
+            ') WITH (json_doc NVARCHAR(MAX)) AS [src]  -- LF: one document per line',
+            // Blank lines come back as NULL (or a lone CR for CRLF files) and
+            // would violate the NOT NULL staging column (error 515).
+            "WHERE LTRIM(RTRIM(REPLACE([src].json_doc, CHAR(13), N''))) <> N'';",
             '',
             '-- The demos below work on one document at a time, so they use a',
             '-- single line. Concatenated NDJSON is not one document.',
             'DECLARE @json NVARCHAR(MAX);',
-            'SELECT TOP (1) @json = json_doc FROM @ndjson;',
+            'SELECT TOP (1) @json = json_doc FROM @ndjson WHERE ISJSON(json_doc) = 1;',
             '',
         );
     } else if (jsonBulkSource && jsonSingleLobSource) {
@@ -1803,6 +1806,8 @@ export function generateJsonFunctions(
             '',
         );
         if (jsonFormat === 'ndjson') {
+            const invalidLines = metadata.json_invalid_lines;
+            const skipMalformed = typeof invalidLines === 'number' && invalidLines > 0;
             // An NDJSON file is not a JSON document, so reading it whole and
             // handing it to OPENJSON cannot work - it is a sequence of
             // independent documents, one per line. Wrapping the lines into an
@@ -1813,10 +1818,16 @@ export function generateJsonFunctions(
                 '-- lines are wrapped into an array first. STRING_SPLIT does not',
                 '-- guarantee order; each line is an independent document, so the',
                 '-- set is the same either way.',
+                ...(skipMalformed
+                    ? ['-- Malformed lines were found during analysis and are skipped.']
+                    : []),
                 "SELECT @json = N'[' + STRING_AGG("
                     + "REPLACE([value], CHAR(13), N''), N',') + N']'",
                 'FROM STRING_SPLIT(@json, CHAR(10))',
-                "WHERE LTRIM(RTRIM(REPLACE([value], CHAR(13), N''))) <> N'';",
+                skipMalformed
+                    ? "WHERE LTRIM(RTRIM(REPLACE([value], CHAR(13), N''))) <> N''\n"
+                        + "  AND ISJSON(REPLACE([value], CHAR(13), N'')) = 1;"
+                    : "WHERE LTRIM(RTRIM(REPLACE([value], CHAR(13), N''))) <> N'';",
                 '',
             );
         }
@@ -2012,6 +2023,15 @@ export function generateJsonFunctions(
             .map(([c]) => `[${escapeIdentifier(c)}]`)
             .join(', ');
         if (insertCols) {
+            const ndjsonRows = jsonBulkSource !== null && jsonFormat === 'ndjson';
+            // `[src]` carries a `json_doc` column, so an unqualified projection
+            // would be ambiguous (error 209) for a property of the same name.
+            const selectCols = ndjsonRows
+                ? schema
+                      .filter(([c]) => (nesting[c] ?? 'scalar') === 'scalar')
+                      .map(([c]) => `[j].[${escapeIdentifier(c)}]`)
+                      .join(', ')
+                : insertCols;
             lines.push(
                 '',
                 '-- ----------------------------------------------------------------',
@@ -2019,8 +2039,8 @@ export function generateJsonFunctions(
                 '--    (create the table first — see CREATE TABLE tab)',
                 '-- ----------------------------------------------------------------',
                 `INSERT INTO [${schemaName}].[${tableName}] (${insertCols})`,
-                `SELECT ${insertCols}`,
-                ...(jsonBulkSource !== null && jsonFormat === 'ndjson'
+                `SELECT ${selectCols}`,
+                ...(ndjsonRows
                     ? [
                           '-- Every staged NDJSON line, not just the @json demo row',
                           'FROM @ndjson AS [src]',
@@ -2029,7 +2049,7 @@ export function generateJsonFunctions(
                     : ['FROM OPENJSON(@json)']),
                 'WITH (',
                 openjsonWith,
-                jsonBulkSource !== null && jsonFormat === 'ndjson' ? ') AS [j];' : ');',
+                ndjsonRows ? ') AS [j];' : ');',
             );
         }
     }
@@ -2348,7 +2368,7 @@ export function generateAllStatements(
     // script, so it always gets its own name.
     const externalTableName = options.externalTableName
         ? cleanIdentifier(options.externalTableName)
-        : `ext_${tableName}`;
+        : affixedIdentifier(tableName, 'ext_', '');
     const fmtName = options.formatName
         ? cleanIdentifier(options.formatName)
         : defaultExternalFormatName(effectiveMetadata);
