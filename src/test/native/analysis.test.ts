@@ -1037,6 +1037,7 @@ describe('service facade', () => {
             targetPlatform: 'sql_server_2022',
         });
         assert.match(layout, /FROM 'data\/north\/sales_scalars\.csv'/);
+        assert.match(layout, /CREATE TABLE \[dbo\]\.\[north_sales_scalars\]/, 'a failed sibling keeps the name stable');
         const named = service.generateMultiFileScript({
             entries: [{ metadata: at('north') }, { metadata: failedSouth }],
             storageUrl: 'https://acct.blob.core.windows.net/c/data/south/sales_scalars.csv',
@@ -1074,6 +1075,15 @@ describe('multi-file export helpers', () => {
         assert.equal(commonDirectory(['C:\\north', 'D:\\south']), null);
         assert.equal(commonDirectory(['\\\\a\\one\\x', '\\\\a\\two\\y']), null);
         assert.equal(commonDirectory(['C:\\data\\north', 'C:\\data\\south']), 'C:\\data');
+    });
+
+    it('reserves the Fabric staging table name of every file', () => {
+        const assignments = assignExportTableNames([
+            { schemaName: 'dbo', derivedName: 'sales' },
+            { schemaName: 'dbo', derivedName: 'stg_sales' },
+        ]);
+        assert.equal(assignments[0]!.tableName, 'sales');
+        assert.notEqual(assignments[1]!.tableName?.toLowerCase(), 'stg_sales');
     });
 
     it('reserves the truncated external table name of long explicit names', () => {

@@ -2096,7 +2096,7 @@ export class UiController {
             };
         };
         const entries: Array<{ metadata: FileMetadata; file: RegisteredFile }> = [];
-        const failed: Array<{ label: string; error: string; file: RegisteredFile }> = [];
+        const failed: Array<{ label: string; error: string; file: RegisteredFile; metadata: FileMetadata }> = [];
         const budget = Math.min(files.length, MAX_EXPORT_FILES);
         this.store.update({ error: null });
         reportProgress('Preparing export…');
@@ -2119,7 +2119,12 @@ export class UiController {
                     return;
                 }
                 if (metadata.error) {
-                    failed.push({ label: registered.entry.label, error: redact(metadata.error), file: registered });
+                    failed.push({
+                        label: registered.entry.label,
+                        error: redact(metadata.error),
+                        file: registered,
+                        metadata,
+                    });
                     continue;
                 }
                 entries.push({ metadata, file: registered });
@@ -2180,7 +2185,7 @@ export class UiController {
      */
     private buildExportScript(
         entries: ReadonlyArray<{ metadata: FileMetadata; file: RegisteredFile }>,
-        failed: ReadonlyArray<{ label: string; error: string; file: RegisteredFile }>,
+        failed: ReadonlyArray<{ label: string; error: string; file: RegisteredFile; metadata: FileMetadata }>,
         state: AppStateSnapshot,
         selectedPath: string | null,
     ): { sql: string; notices: string[] } {
@@ -2200,7 +2205,7 @@ export class UiController {
         // storage URL, so they all keep placeholders rather than some pointing
         // at a guessed blob (and mismatching the others' data source).
         const noSharedLayout = roots.size > 1 && common === null;
-        const plans = entries.map(({ metadata, file }) => {
+        const planFor = (metadata: FileMetadata, file: RegisteredFile) => {
             const matched = this.matchingSettings(this.store.settingsFor(file), metadata);
             const stored = matched.settings.tableName;
             const derived = this.service.resolveTableName(metadata, null);
@@ -2210,8 +2215,12 @@ export class UiController {
                 ? stored
                 : null;
             return { metadata, file, matched, derived, explicit };
-        });
-        const names = assignExportTableNames(plans.map((plan) => ({
+        };
+        const plans = entries.map(({ metadata, file }) => planFor(metadata, file));
+        // Failed files still take part in naming (appended after the analysed
+        // ones), so a failure never changes which table another file loads.
+        const namingPlans = [...plans, ...failed.map(({ metadata, file }) => planFor(metadata, file))];
+        const names = assignExportTableNames(namingPlans.map((plan) => ({
             schemaName: plan.matched.settings.schemaName || 'dbo',
             derivedName: plan.derived,
             explicitName: plan.explicit,
@@ -2234,7 +2243,7 @@ export class UiController {
             const label = plan.file.entry.label;
             const schemaName = plan.matched.settings.schemaName || 'dbo';
             if (assigned.tableName === null) {
-                const other = plans[assigned.conflictWith]?.file.entry.label ?? 'another file';
+                const other = namingPlans[assigned.conflictWith]?.file.entry.label ?? 'another file';
                 tableConflicts.push(label);
                 return [
                     `-- Skipped ${sqlComment(label)}: its table ${sqlComment(`${schemaName}.${plan.explicit ?? ''}`)}`,

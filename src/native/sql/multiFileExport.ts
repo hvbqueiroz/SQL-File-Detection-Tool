@@ -72,6 +72,9 @@ export const MAX_SQL_IDENTIFIER_LENGTH = 128;
 /** The generator names a file's external table `ext_<table>`. */
 const EXTERNAL_TABLE_PREFIX = 'ext_';
 
+/** Fabric loads stage through `stg_<table>`. */
+const STAGING_TABLE_PREFIX = 'stg_';
+
 /** Longest regular table name whose external table still fits in `sysname`. */
 const MAX_EXPORT_TABLE_NAME_LENGTH = MAX_SQL_IDENTIFIER_LENGTH - EXTERNAL_TABLE_PREFIX.length;
 
@@ -116,11 +119,15 @@ export function assignExportTableNames(
     const owners = new Map<string, number>();
     // Reserve the identifiers the generator actually emits: the external
     // table name is truncated to `sysname`, so two long names differing only
-    // at the end would otherwise share one `ext_` table.
+    // at the end would otherwise share one `ext_` table. The `stg_` staging
+    // table (Fabric loads) is reserved for the same reason.
     const keysFor = (schema: string, name: string): string[] => {
         const scope = schema.toUpperCase();
-        return [name, affixedIdentifier(name, EXTERNAL_TABLE_PREFIX, '')]
-            .map((value) => `${scope}|${value.toUpperCase()}`);
+        return [
+            name,
+            affixedIdentifier(name, EXTERNAL_TABLE_PREFIX, ''),
+            affixedIdentifier(name, STAGING_TABLE_PREFIX, ''),
+        ].map((value) => `${scope}|${value.toUpperCase()}`);
     };
     const ownerOf = (schema: string, name: string): number | undefined =>
         keysFor(schema, name).map((key) => owners.get(key)).find((owner) => owner !== undefined);

@@ -436,7 +436,11 @@ export class NativeAnalysisService {
             const filePath = filePathOf(entry);
             return common !== null && filePath !== null ? path.relative(common, filePath) : null;
         };
-        const names = assignExportTableNames(entries.map((entry) => {
+        // Failed files take part in naming after the analysed ones, so a
+        // failure never changes which table another file loads into.
+        const failedEntries = request.entries.filter((entry) => !entries.includes(entry));
+        const namingEntries = [...entries, ...failedEntries];
+        const names = assignExportTableNames(namingEntries.map((entry) => {
             const relative = relativeOf(entry);
             return {
                 schemaName,
@@ -488,7 +492,7 @@ export class NativeAnalysisService {
             const label = labelOf(entry);
             const assigned = names[index]!;
             if (assigned.tableName === null) {
-                const other = entries[assigned.conflictWith];
+                const other = namingEntries[assigned.conflictWith];
                 chunks.push(
                     `-- Skipped ${sqlComment(label)}: its table name is already used by ` +
                         `${sqlComment(other ? labelOf(other) : 'another file')} in this export. ` +

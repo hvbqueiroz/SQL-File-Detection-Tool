@@ -3114,6 +3114,7 @@ test('export all keeps folder-relative paths when another file in the layout fai
         const sql = record.saved[0].content;
         assert.match(sql, /folder\/north\/sales\.csv/);
         assert.doesNotMatch(sql, /folder\/sales\.csv/);
+        assert.match(sql, /CREATE TABLE \[dbo\]\.\[north_sales\]/, 'a failed sibling keeps the name stable');
     } finally {
         await ui.dispose();
         cleanup(record);
