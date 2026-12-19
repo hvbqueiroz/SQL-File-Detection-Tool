@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.1.23
+
+### Changed
+
+- Works in Restricted Mode, so untrusted folders no longer disable it.
+- Export all keeps same-named files in separate tables and storage paths, and
+  skips failed or conflicting files with a notice.
+
+### Fixed
+
+- More reliable JSON, NDJSON, and CSV scripts, storage paths, and object names.
+- Correct Delta, Iceberg, Parquet, and Excel analysis, with memory limits for
+  crafted files.
+- Changing the preview row count no longer interrupts analysis or exports.
+
 ## 1.1.22
 
 ### Added

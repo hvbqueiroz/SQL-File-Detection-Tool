@@ -2,7 +2,7 @@
   "name": "sql-file-detection",
   "displayName": "SQL File Detection Tool",
   "description": "Inspect CSV, JSON, Parquet, and Delta files, preview rows, and generate T-SQL for SQL Server, Azure SQL, and Fabric.",
-  "version": "1.1.22",
+  "version": "1.1.23",
   "preview": true,
   "publisher": "hvbqueiroz",
   "license": "MIT",
