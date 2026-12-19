@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 1.1.23
+## 1.1.24
 
 ### Changed
 

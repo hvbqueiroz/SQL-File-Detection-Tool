@@ -231,7 +231,7 @@ test('Windows CLI follows the installed bootstrap version directory rather than 
         assert.throws(() => cliScript(executable, 'win32'), /missing/);
         fs.writeFileSync(path.join(owned.root, 'bin', 'code.cmd'),
             '"%~dp0..\\Code.exe" "%~dp0..\\resources\\app\\out\\cli.js" %*\r\n');
-        assert.equal(cliScript(executable, 'win32'), path.join(owned.root, 'resources/app/out/cli.js'));
+        assert.equal(cliScript(executable, 'win32'), path.win32.resolve(executable, '../resources/app/out/cli.js'));
     } finally { owned.cleanup(); }
 });
 
