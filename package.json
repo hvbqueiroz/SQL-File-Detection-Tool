@@ -35,6 +35,11 @@
   },
   "homepage": "https://github.com/HugoMSFT/SQL-File-Detection-Tool#readme",
   "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
   "activationEvents": [
     "onView:sqlFileDetectionTool.sidebar"
   ],
