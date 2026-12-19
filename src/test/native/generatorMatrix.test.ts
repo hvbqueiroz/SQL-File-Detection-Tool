@@ -1624,6 +1624,28 @@ describe('review round 1 regressions', () => {
         assert.doesNotMatch(insert, /FROM OPENJSON\(@json\)/);
     });
 
+    it('skips malformed NDJSON lines the analysis skipped instead of failing OPENJSON', () => {
+        const ndjsonUrl = BLOB_URL.replace('orders.json', 'orders.ndjson');
+        const clean = generateJsonFunctions(jsonDocMetadata('ndjson'), {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: ndjsonUrl,
+        });
+        assert.doesNotMatch(clean, /CASE WHEN ISJSON\(/);
+        const dirty: GeneratorMetadata = { ...jsonDocMetadata('ndjson'), json_invalid_lines: 2 };
+        const guard = /CROSS APPLY OPENJSON\(CASE WHEN ISJSON\(\[src\]\.json_doc\) = 1 THEN \[src\]\.json_doc END\)/;
+        const functions = generateJsonFunctions(dirty, {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: ndjsonUrl,
+        });
+        assert.match(functions.slice(functions.indexOf('INSERT INTO [dbo]')), guard);
+        assert.doesNotMatch(functions, /CROSS APPLY OPENJSON\(\[src\]\.json_doc\)/);
+        const openrowset = generateOpenrowset(dirty, {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: ndjsonUrl,
+        });
+        assert.match(openrowset, /CROSS APPLY OPENJSON\(CASE WHEN ISJSON\(\[src\]\.doc\) = 1 THEN \[src\]\.doc END\)/);
+    });
+
     it('expands nested values from the root of a single-object document', () => {
         for (const format of ['object', 'ndjson'] as const) {
             const sql = generateJsonFunctions(jsonDocMetadata(format), {

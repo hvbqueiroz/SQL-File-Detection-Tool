@@ -35,6 +35,7 @@ import {
     generateColumnDefinitions,
     generateOpenjsonColumns,
     jsonRowFrameOptions,
+    ndjsonDocument,
     jsonSingleLobOptions,
     singleLobKeyword,
     notSupportedMessage,
@@ -223,7 +224,7 @@ function ndjsonCloudLines(
     if (cols.length > 0) {
         lines.push(
             ') WITH (doc NVARCHAR(MAX)) AS [src]  -- LF: one document per line',
-            'CROSS APPLY OPENJSON([src].doc)',
+            `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, '[src].doc')})`,
             'WITH (',
             cols.join(',\n'),
             ') AS [j];',
@@ -251,7 +252,7 @@ function ndjsonLocalLines(
     if (cols.length > 0) {
         lines.push(
             ') WITH (doc NVARCHAR(MAX)) AS [src]  -- LF: one document per line',
-            'CROSS APPLY OPENJSON([src].doc)',
+            `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, '[src].doc')})`,
             'WITH (',
             cols.join(',\n'),
             ') AS [j];',
@@ -459,13 +460,13 @@ function openrowsetFabric(
         const openjsonCols = generateOpenjsonColumns(metadata, 4);
         if (openjsonCols.length > 0) {
             lines.push(
-                'CROSS APPLY OPENJSON(src.json_doc)',
+                `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, 'src.json_doc')})`,
                 'WITH (',
                 openjsonCols.join(',\n'),
                 ') AS j;',
             );
         } else {
-            lines.push('CROSS APPLY OPENJSON(src.json_doc) AS j;');
+            lines.push(`CROSS APPLY OPENJSON(${ndjsonDocument(metadata, 'src.json_doc')}) AS j;`);
         }
         return lines.join('\n');
     }

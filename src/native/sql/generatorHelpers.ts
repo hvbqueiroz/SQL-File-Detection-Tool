@@ -237,6 +237,20 @@ export function csvReaderOptions(
 }
 
 /**
+ * The per-line document handed to OPENJSON when reading NDJSON row by row.
+ *
+ * When analysis skipped malformed lines, OPENJSON would otherwise fail on the
+ * first one. `OPENJSON(NULL)` returns no rows, and a CASE expression (unlike a
+ * WHERE filter) cannot be reordered after the parse by the optimizer.
+ */
+export function ndjsonDocument(metadata: GeneratorMetadata, expression: string): string {
+    const invalid = metadata.json_invalid_lines;
+    return metadata.json_format === 'ndjson' && typeof invalid === 'number' && invalid > 0
+        ? `CASE WHEN ISJSON(${expression}) = 1 THEN ${expression} END`
+        : expression;
+}
+
+/**
  * Options that make the CSV reader return whole JSON text per row.
  *
  * This framing is for the *virtualization* connectors (`abs://` / `adls://`),

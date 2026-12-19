@@ -88,6 +88,7 @@ import {
     generateColumnDefinitions,
     generateOpenjsonColumns,
     jsonRowFrameOptions,
+    ndjsonDocument,
     jsonSingleLobOptions,
     masterKeyLines,
     notSupportedMessage,
@@ -589,7 +590,7 @@ function bulkInsertFabricAlternatives(
             .concat(jsonRowFrameOptions(metadata, 4, rowTerminator))
             .concat([
                 ') WITH (json_doc NVARCHAR(MAX)) AS src',
-                'CROSS APPLY OPENJSON(src.json_doc)',
+                `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, 'src.json_doc')})`,
                 'WITH (',
                 openjsonCols.join(',\n'),
                 ') AS j;',
@@ -1724,13 +1725,13 @@ export function generateJsonFunctions(
         );
         if (openjsonCols.length > 0) {
             lines.push(
-                'CROSS APPLY OPENJSON([src].json_doc)',
+                `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, '[src].json_doc')})`,
                 'WITH (',
                 openjsonWith,
                 ') AS [j];',
             );
         } else {
-            lines.push('CROSS APPLY OPENJSON([src].json_doc) AS [j];');
+            lines.push(`CROSS APPLY OPENJSON(${ndjsonDocument(metadata, '[src].json_doc')}) AS [j];`);
         }
         lines.push(
             '',
@@ -1986,13 +1987,13 @@ export function generateJsonFunctions(
         );
         if (openjsonCols.length > 0) {
             lines.push(
-                'CROSS APPLY OPENJSON(src.json_doc)',
+                `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, 'src.json_doc')})`,
                 'WITH (',
                 openjsonCols.join(',\n'),
                 ') AS j;',
             );
         } else {
-            lines.push('CROSS APPLY OPENJSON(src.json_doc) AS j;');
+            lines.push(`CROSS APPLY OPENJSON(${ndjsonDocument(metadata, 'src.json_doc')}) AS j;`);
         }
     } else if (isOnPrem) {
         lines.push(
@@ -2023,7 +2024,7 @@ export function generateJsonFunctions(
                     ? [
                           '-- Every staged NDJSON line, not just the @json demo row',
                           'FROM @ndjson AS [src]',
-                          'CROSS APPLY OPENJSON([src].json_doc)',
+                          `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, '[src].json_doc')})`,
                       ]
                     : ['FROM OPENJSON(@json)']),
                 'WITH (',
