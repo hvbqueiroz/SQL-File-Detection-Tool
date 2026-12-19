@@ -25,9 +25,11 @@ import {
     FileChangedError,
     SimpleCancellationTokenSource,
     assignExportTableNames,
+    commonDirectory,
     createPrerequisiteLedger,
     deduplicateExportPrerequisites,
     describeError,
+    isRootlessStorageUrl,
     DIRECTORY_SCAN_MAX_DEPTH,
     DIRECTORY_SCAN_MAX_DIRECTORIES,
     DIRECTORY_SCAN_MAX_FILES,
@@ -213,28 +215,6 @@ function isDataFileName(encodedName: string): boolean {
     return fileType !== undefined && fileType !== 'unknown';
 }
 
-/** The deepest directory containing every directory in *directories*. */
-function commonDirectory(directories: readonly string[]): string {
-    const caseInsensitive = process.platform === 'win32';
-    const split = directories.map((directory) => path.resolve(directory).split(path.sep));
-    const first = split[0] ?? [];
-    let length = first.length;
-    for (const parts of split.slice(1)) {
-        let shared = 0;
-        while (
-            shared < Math.min(length, parts.length)
-            && (caseInsensitive
-                ? parts[shared]!.toLowerCase() === first[shared]!.toLowerCase()
-                : parts[shared] === first[shared])
-        ) {
-            shared += 1;
-        }
-        length = shared;
-    }
-    const common = first.slice(0, length).join(path.sep);
-    return common === '' || common.endsWith(':') ? `${common}${path.sep}` : common;
-}
-
 /**
  * Resolve the storage URL one file in a multi-file export should use.
  *
@@ -270,7 +250,7 @@ export function exportStorageUrl(
         .reduce((lowest, index) => Math.min(lowest, index), storageUrl.length);
     const head = storageUrl.slice(0, suffixStart);
     const match = /^[a-z][a-z0-9+.-]*:\/\/[^/]+(\/.*)?$/i.exec(head);
-    if (!match) {
+    if (!match || isRootlessStorageUrl(head)) {
         return null;
     }
     const urlPath = match[1] ?? '';

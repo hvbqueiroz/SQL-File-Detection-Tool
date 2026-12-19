@@ -79,8 +79,10 @@ export { generateOpenrowset, type OpenrowsetOptions } from './sql/openrowset';
 export {
     assignExportTableNames,
     commentOutScript,
+    commonDirectory,
     createPrerequisiteLedger,
     deduplicateExportPrerequisites,
+    isRootlessStorageUrl,
     MAX_SQL_IDENTIFIER_LENGTH,
     type ExportTableAssignment,
     type ExportTableRequest,

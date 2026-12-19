@@ -2752,6 +2752,12 @@ test('export storage URLs are derived per file and fall back to placeholders whe
     );
     assert.equal(exportStorageUrl('https://a.blob.core.windows.net/c/dir', at('b.csv'), folder), null);
     assert.equal(exportStorageUrl('', at('b.csv'), folder), null);
+    // A bare account endpoint has no container, so a file must not become one.
+    assert.equal(exportStorageUrl('https://a.blob.core.windows.net/', at('b.csv'), folder), null);
+    assert.equal(
+        exportStorageUrl('abs://c@a.blob.core.windows.net/', at('b.csv'), folder),
+        'abs://c@a.blob.core.windows.net/b.csv',
+    );
 
     // A file URL names the selected file: siblings are resolved from its
     // directory, never by re-appending the root-relative folder.

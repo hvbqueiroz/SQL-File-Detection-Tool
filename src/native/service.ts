@@ -46,8 +46,10 @@ import {
 } from './sql/generator';
 import {
     assignExportTableNames,
+    commonDirectory,
     createPrerequisiteLedger,
     deduplicateExportPrerequisites,
+    isRootlessStorageUrl,
 } from './sql/multiFileExport';
 import { sqlComment } from './sql/escaping';
 import { DEFAULT_TARGET_PLATFORM, PLATFORMS, normalizePlatform } from './sql/typeMapping';
@@ -404,19 +406,51 @@ export class NativeAnalysisService {
             ?? (typeof entry.metadata.file_name === 'string' && entry.metadata.file_name
                 ? entry.metadata.file_name
                 : path.basename(String(entry.metadata.file_path ?? 'file')));
-        const names = assignExportTableNames(request.entries.map((entry) => ({
-            schemaName,
-            derivedName: resolveTableName(entry.metadata, null),
-            explicitName: entry.tableName || null,
-        })));
+        const chunks: string[] = [];
+        // A failed analysis has no trustworthy schema, so it must not produce
+        // executable DDL built from a fabricated placeholder column.
+        const entries = request.entries.filter((entry) => {
+            if (!entry.metadata.error) {
+                return true;
+            }
+            chunks.push(
+                `-- Skipped ${sqlComment(labelOf(entry))}: ${sqlComment(String(entry.metadata.error))}`,
+            );
+            return false;
+        });
+        const filePathOf = (entry: ExportEntry): string | null =>
+            typeof entry.metadata.file_path === 'string' && entry.metadata.file_path
+                ? entry.metadata.file_path
+                : null;
+        const located = entries.map(filePathOf);
+        const common = located.length > 0 && located.every((value) => value !== null)
+            ? commonDirectory(located.map((value) => path.dirname(value!)))
+            : null;
+        const relativeOf = (entry: ExportEntry): string | null => {
+            const filePath = filePathOf(entry);
+            return common !== null && filePath !== null ? path.relative(common, filePath) : null;
+        };
+        const names = assignExportTableNames(entries.map((entry) => {
+            const relative = relativeOf(entry);
+            return {
+                schemaName,
+                derivedName: resolveTableName(entry.metadata, null),
+                explicitName: entry.tableName || null,
+                relativeDirectory: relative === null
+                    ? undefined
+                    : path.dirname(relative).split(/[\\/]+/).filter((part) => part !== '.').join('/'),
+            };
+        }));
         const sharedUrl = request.storageUrl || null;
         const sharedHead = sharedUrl?.split(/[?#]/, 1)[0] ?? '';
         const sharedSuffix = sharedUrl?.slice(sharedHead.length) ?? '';
-        const sharedIsFolder = sharedHead.endsWith('/');
-        // A shared folder URL is completed with each file's own encoded name,
-        // so external tables (whose LOCATION is the URL itself) never read the
-        // whole folder. Delta and Iceberg tables are directories: they get a
-        // folder below it, except a lone table whose URL already names it.
+        const sharedIsFolder = sharedHead.endsWith('/') && !isRootlessStorageUrl(sharedHead);
+        // A shared folder URL is completed with each file's own encoded path
+        // below the export's common directory, so external tables (whose
+        // LOCATION is the URL itself) never read the whole folder and files
+        // with the same name in different folders never share a blob. Delta
+        // and Iceberg tables are directories: they get a folder below it,
+        // except a lone table whose URL already names it.
         const storageUrlFor = (entry: ExportEntry): string | null => {
             if (entry.storageUrl !== undefined) {
                 return entry.storageUrl;
@@ -425,31 +459,30 @@ export class NativeAnalysisService {
                 return null;
             }
             if (!sharedIsFolder) {
-                return request.entries.length === 1 ? sharedUrl : null;
+                return entries.length === 1 && !isRootlessStorageUrl(sharedHead) ? sharedUrl : null;
             }
             const fileType = String(entry.metadata.file_type ?? '').toLowerCase();
             const directoryTable = fileType === 'delta' || fileType === 'iceberg';
-            if (directoryTable && request.entries.length === 1) {
+            if (directoryTable && entries.length === 1) {
                 return sharedUrl;
             }
-            const name = (typeof entry.metadata.file_name === 'string' && entry.metadata.file_name)
-                || (entry.metadata.file_path ? path.basename(String(entry.metadata.file_path)) : '')
+            const name = relativeOf(entry)
+                || (typeof entry.metadata.file_name === 'string' && entry.metadata.file_name)
                 || entry.label
                 || '';
             const segments = name.split(/[\\/]+/).filter((segment) => segment !== '' && segment !== '.');
-            if (segments.length === 0 || segments.includes('..')) {
+            if (segments.length === 0 || segments.includes('..') || path.isAbsolute(name)) {
                 return null;
             }
             const relative = segments.map(encodeURIComponent).join('/');
             return `${sharedHead}${relative}${directoryTable ? '/' : ''}${sharedSuffix}`;
         };
         const ledger = createPrerequisiteLedger();
-        const chunks: string[] = [];
-        request.entries.forEach((entry, index) => {
+        entries.forEach((entry, index) => {
             const label = labelOf(entry);
             const assigned = names[index]!;
             if (assigned.tableName === null) {
-                const other = request.entries[assigned.conflictWith];
+                const other = entries[assigned.conflictWith];
                 chunks.push(
                     `-- Skipped ${sqlComment(label)}: its table name is already used by ` +
                         `${sqlComment(other ? labelOf(other) : 'another file')} in this export. ` +

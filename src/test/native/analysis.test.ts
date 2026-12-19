@@ -985,6 +985,35 @@ describe('service facade', () => {
         assert.match(explicit, /-- Skipped second\.tsv: its table name is already used/);
     });
 
+    it('keeps subfolders apart, skips failed analyses and refuses bare endpoints', async () => {
+        const service = new NativeAnalysisService(REPO_ROOT);
+        const csv = await analyze('data sample/csv/sales_scalars.csv');
+        const at = (folder: string): typeof csv => ({
+            ...csv,
+            file_path: path.join(REPO_ROOT, 'exports', folder, 'sales_scalars.csv'),
+        });
+        const broken: typeof csv = { ...csv, file_name: 'broken.parquet', file_type: 'parquet', error: 'Corrupt footer' };
+        const script = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: at('south') }, { metadata: broken }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/data/',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(script, /FROM 'data\/north\/sales_scalars\.csv'/);
+        assert.match(script, /FROM 'data\/south\/sales_scalars\.csv'/);
+        assert.match(script, /CREATE TABLE \[dbo\]\.\[north_sales_scalars\]/);
+        assert.match(script, /CREATE TABLE \[dbo\]\.\[south_sales_scalars\]/);
+        assert.match(script, /-- Skipped broken\.parquet: Corrupt footer/);
+        assert.doesNotMatch(script, /\[broken\]/);
+
+        const bare = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: at('south') }],
+            storageUrl: 'https://acct.blob.core.windows.net/',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.doesNotMatch(bare, /sales_scalars\.csv@acct/);
+        assert.doesNotMatch(bare, /CONFLICT/);
+    });
+
     it('points each external table at its own file below a shared folder URL', async () => {
         const service = new NativeAnalysisService(REPO_ROOT);
         const csv = await analyze('data sample/csv/sales_scalars.csv');
@@ -996,11 +1025,11 @@ describe('service facade', () => {
             targetPlatform: 'sql_server_2022',
         });
         const locations = [...script.matchAll(/^\s*LOCATION = '([^']*)'/gm)].map((match) => match[1]);
-        assert.ok(locations.includes('in box/sales_scalars.csv'), locations.join(' | '));
-        assert.ok(locations.includes('in box/sales_scalars_pipe.csv'), locations.join(' | '));
+        assert.ok(locations.includes('in box/csv/sales_scalars.csv'), locations.join(' | '));
+        assert.ok(locations.includes('in box/csv/sales_scalars_pipe.csv'), locations.join(' | '));
         assert.ok(!locations.includes('in box'), 'no table reads the whole folder');
         assert.ok(
-            locations.some((location) => /^in box\/events_delta\/?$/.test(location ?? '')),
+            locations.some((location) => /^in box\/tables\/events_delta\/?$/.test(location ?? '')),
             `the Delta table keeps a folder location: ${locations.join(' | ')}`,
         );
     });

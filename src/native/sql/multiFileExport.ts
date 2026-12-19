@@ -13,8 +13,47 @@
  *     so every statement of the later file would run against the wrong one.
  */
 
+import * as path from 'path';
+
 import { affixedIdentifier, cleanIdentifier, splitGoBatches, sqlComment } from './escaping';
 import { deduplicateSharedPrerequisites } from './generator';
+
+/** The deepest directory containing every directory in *directories*. */
+export function commonDirectory(directories: readonly string[]): string {
+    const caseInsensitive = process.platform === 'win32';
+    const split = directories.map((directory) => path.resolve(directory).split(path.sep));
+    const first = split[0] ?? [];
+    let length = first.length;
+    for (const parts of split.slice(1)) {
+        let shared = 0;
+        while (
+            shared < Math.min(length, parts.length)
+            && (caseInsensitive
+                ? parts[shared]!.toLowerCase() === first[shared]!.toLowerCase()
+                : parts[shared] === first[shared])
+        ) {
+            shared += 1;
+        }
+        length = shared;
+    }
+    const common = first.slice(0, length).join(path.sep);
+    return common === '' || common.endsWith(':') ? `${common}${path.sep}` : common;
+}
+
+/**
+ * True for a bare storage endpoint such as `https://acct.blob.core.windows.net/`.
+ *
+ * Its path names no container, so appending a file name would turn the file
+ * into the container. Scheme forms that carry the container in the authority
+ * (`abs://container@host/`) are folders and are not rootless.
+ */
+export function isRootlessStorageUrl(urlWithoutQuery: string): boolean {
+    const match = /^[a-z][a-z0-9+.-]*:\/\/([^/]+)(\/.*)?$/i.exec(urlWithoutQuery);
+    if (!match) {
+        return false;
+    }
+    return !match[1]!.includes('@') && (match[2] ?? '').replace(/\/+$/, '') === '';
+}
 
 /** SQL Server's `sysname` limit. */
 export const MAX_SQL_IDENTIFIER_LENGTH = 128;
