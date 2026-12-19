@@ -18,6 +18,7 @@ import { unzipSync } from 'fflate';
 import { throwIfCancelled, type CancellationToken } from '../cancellation';
 import { LimitExceededError, NativeAnalysisError } from '../errors';
 import {
+    MAX_COLUMNS,
     MAX_IN_MEMORY_BYTES,
     MAX_ZIP_ENTRY_BYTES,
     MAX_ZIP_RATIO,
@@ -219,6 +220,13 @@ function scanSheet(
             const content = cellMatch[2] ?? '';
             const refMatch = /r="([A-Za-z]+)\d+"/.exec(attributes);
             const columnIndex = refMatch ? columnIndexFromRef(refMatch[1]) : cells.length;
+            // Bound before padding: a single `r="ZZZZZZ1"` would otherwise
+            // allocate hundreds of millions of nulls.
+            if (columnIndex >= MAX_COLUMNS) {
+                throw new LimitExceededError(
+                    `Worksheet has a cell beyond the ${MAX_COLUMNS}-column limit`,
+                );
+            }
             while (cells.length < columnIndex) {
                 cells.push(null);
             }

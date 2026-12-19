@@ -136,6 +136,11 @@ export interface FileMetadata {
     json_sample_values?: Record<string, SampleValue>;
     /** False when a heterogeneous or truncated shape requires schemaless OPENJSON. */
     json_typed_projection_safe?: boolean;
+    /**
+     * Malformed NDJSON lines skipped during analysis. Present only when > 0;
+     * a line-by-line OPENJSON load will fail on those lines.
+     */
+    json_invalid_lines?: number;
     analysis_truncated?: boolean;
     /** Caller-supplied explicit SQL types keyed by column name. */
     sql_type_overrides?: Record<string, string>;

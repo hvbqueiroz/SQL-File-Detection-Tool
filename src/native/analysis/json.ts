@@ -312,6 +312,7 @@ async function analyzeNdjsonCandidate(
 
     const result = accumulator.build('ndjson', rowCount, false);
     if (invalidLines > 0) {
+        result.json_invalid_lines = invalidLines;
         appendWarning(
             result,
             `Skipped ${invalidLines} invalid NDJSON line${invalidLines === 1 ? '' : 's'}.`,

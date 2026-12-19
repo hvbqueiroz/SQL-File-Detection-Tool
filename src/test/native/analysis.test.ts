@@ -11,10 +11,14 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as zlib from 'zlib';
 import { after, before, describe, it } from 'node:test';
 
+import type { SchemaTree } from 'hyparquet' with { 'resolution-mode': 'import' };
+
+import { buildCompressors, parquetTypeName } from '../../native/analysis/parquet';
 import { SimpleCancellationTokenSource } from '../../native/cancellation';
-import { CancellationError } from '../../native/errors';
+import { CancellationError, LimitExceededError } from '../../native/errors';
 import {
     analyzeFileMetadata,
     clearMetadataCache,
@@ -33,6 +37,7 @@ import {
 } from '../../native/encoding';
 import {
     JSON_SCHEMA_MAX_COLUMNS,
+    MAX_IN_MEMORY_BYTES,
     PREVIEW_DEFAULT_ROWS,
     PREVIEW_MAX_ROWS,
 } from '../../native/limits';
@@ -262,6 +267,81 @@ describe('malformed, truncated and hostile input', () => {
         await write('mixed.ndjson', '{"a":1}\nnot json\n{"a":3}\n');
         const metadata = await analyzeTemp('mixed.ndjson');
         assert.strictEqual(metadata.file_type, 'json');
+        assert.strictEqual(metadata.json_invalid_lines, 1);
+        assert.strictEqual(metadata.row_count, 2);
+    });
+
+    it('omits the invalid-line count from clean NDJSON', async () => {
+        await write('clean.ndjson', '{"a":1}\n{"a":3}\n');
+        const metadata = await analyzeTemp('clean.ndjson');
+        assert.strictEqual('json_invalid_lines' in metadata, false);
+    });
+
+    it('keeps literal missing-value tokens from forcing a numeric or BIT type', async () => {
+        await write(
+            'na-tokens.csv',
+            'qty,flag,blank,label\n100,true,1,x\nNA,NULL,,y\n200,false,3,z\n',
+        );
+        const metadata = await analyzeTemp('na-tokens.csv');
+        const schema = Object.fromEntries(metadata.schema ?? []);
+        // SQL Server reads `NA`/`NULL` literally, so INT/BIT would fail to load.
+        assert.strictEqual(schema.qty, 'object');
+        assert.strictEqual(schema.flag, 'object');
+        // A genuinely empty field is a safe NULL and keeps the numeric type.
+        assert.strictEqual(schema.blank, 'int32');
+        assert.ok((metadata.observed_max_string_lengths?.flag ?? 0) >= 5);
+    });
+
+    it('rejects a worksheet cell reference far beyond the column limit', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { zipSync, strToU8 } = require('fflate') as {
+            zipSync(files: Record<string, Uint8Array>): Uint8Array;
+            strToU8(text: string): Uint8Array;
+        };
+        const sheet =
+            '<worksheet><sheetData>' +
+            '<row r="1"><c r="ZZZZZZ1" t="inlineStr"><is><t>x</t></is></c></row>' +
+            '</sheetData></worksheet>';
+        await write(
+            'wide.xlsx',
+            Buffer.from(zipSync({
+                'xl/workbook.xml': strToU8(
+                    '<workbook><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+                ),
+                'xl/_rels/workbook.xml.rels': strToU8(
+                    '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+                ),
+                'xl/worksheets/sheet1.xml': strToU8(sheet),
+            })),
+        );
+        const started = Date.now();
+        const metadata = await analyzeTemp('wide.xlsx');
+        assert.ok(Date.now() - started < 2000, 'a huge column reference must not pad cells');
+        assert.match(metadata.error ?? '', /column limit/);
+    });
+
+    it('subtracts Delta deletion-vector cardinality from the row count', async () => {
+        const schemaString = JSON.stringify({
+            type: 'struct',
+            fields: [{ name: 'id', type: 'long', nullable: true, metadata: {} }],
+        });
+        const writeTable = async (name: string, deletionVector: unknown): Promise<void> => {
+            const logDir = path.join(root, name, '_delta_log');
+            await fs.promises.mkdir(logDir, { recursive: true });
+            const actions = [
+                { metaData: { id: 'x', format: { provider: 'parquet' }, schemaString, partitionColumns: [] } },
+                { add: { path: 'a.parquet', stats: JSON.stringify({ numRecords: 10 }), deletionVector } },
+                { add: { path: 'b.parquet', stats: JSON.stringify({ numRecords: 5 }) } },
+            ];
+            await fs.promises.writeFile(
+                path.join(logDir, '00000000000000000000.json'),
+                actions.map((action) => JSON.stringify(action)).join('\n') + '\n',
+            );
+        };
+        await writeTable('dv_delta', { storageType: 'u', pathOrInlineDv: 'x', sizeInBytes: 1, cardinality: 3 });
+        assert.strictEqual((await analyzeTemp('dv_delta')).row_count, 12);
+        await writeTable('dv_unknown_delta', { storageType: 'u', pathOrInlineDv: 'x' });
+        assert.strictEqual((await analyzeTemp('dv_unknown_delta')).row_count, null);
     });
 
     it('infers exact CSV numerics without rounding boundary values', async () => {
@@ -826,5 +906,37 @@ describe('UTF-16 without a byte order mark', () => {
         const binary = Buffer.from(Array.from({ length: 256 }, (_, i) => [0, 0, 1, 2][i % 4]));
         assert.notStrictEqual(detectEncodingFromBuffer(binary).encoding, 'utf-16-le');
         assert.notStrictEqual(detectEncodingFromBuffer(binary).encoding, 'utf-16-be');
+    });
+});
+describe('Parquet decoding bounds and legacy types', () => {
+    it('caps every zlib codec at the page header size', () => {
+        const compressors = buildCompressors();
+        const bomb = new Uint8Array(zlib.gzipSync(Buffer.alloc(8 * 1024 * 1024)));
+        assert.throws(() => compressors.GZIP(bomb, 1024), LimitExceededError);
+        const exact = new Uint8Array(zlib.gzipSync(Buffer.from('hello')));
+        assert.strictEqual(Buffer.from(compressors.GZIP(exact, 5)).toString(), 'hello');
+        const brotli = new Uint8Array(zlib.brotliCompressSync(Buffer.alloc(1024 * 1024)));
+        assert.throws(() => compressors.BROTLI(brotli, 16), LimitExceededError);
+    });
+
+    it('refuses a page header size beyond the in-memory limit before allocating', () => {
+        let called = false;
+        const compressors = buildCompressors(() => { called = true; });
+        assert.throws(() => compressors.SNAPPY(new Uint8Array(1), MAX_IN_MEMORY_BYTES + 1), LimitExceededError);
+        assert.throws(() => compressors.GZIP(new Uint8Array(1), MAX_IN_MEMORY_BYTES + 1), LimitExceededError);
+        assert.strictEqual(called, false);
+    });
+
+    it('maps legacy converted TIME and TIMESTAMP types to their real units', () => {
+        const leaf = (element: Record<string, unknown>): SchemaTree =>
+            ({ element: { name: 'c', ...element }, children: [], count: 1, path: ['c'] }) as unknown as SchemaTree;
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT64', converted_type: 'TIME_MICROS' })), 'time64[us]');
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT32', converted_type: 'TIME_MILLIS' })), 'time32[ms]');
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT64', converted_type: 'TIMESTAMP_MICROS' })), 'timestamp[us]');
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT64', converted_type: 'TIMESTAMP_MILLIS' })), 'timestamp[ms]');
+        assert.strictEqual(
+            parquetTypeName(leaf({ type: 'INT64', logical_type: { type: 'TIME', isAdjustedToUTC: false, unit: 'NANOS' } })),
+            'time64[ns]',
+        );
     });
 });

@@ -358,6 +358,15 @@ export class DelimitedColumnAccumulator {
 
     public add(cell: string | null): void {
         if (isMissing(cell)) {
+            // pandas reads tokens such as `NA` or `NULL` as missing, but SQL
+            // Server's BULK INSERT/OPENROWSET load them literally, so a
+            // numeric or BIT target would fail to convert them. Only a truly
+            // empty field is a safe NULL; any other missing token forces text.
+            if (cell !== null && cell.length > 0) {
+                this.allBoolean = false;
+                this.allNumeric = false;
+                this.maxRawLength = Math.max(this.maxRawLength, cell.length);
+            }
             return;
         }
         const value = cell as string;

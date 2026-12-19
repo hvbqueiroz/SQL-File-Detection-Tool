@@ -17,7 +17,8 @@ import type {
 } from 'hyparquet' with { 'resolution-mode': 'import' };
 
 import { throwIfCancelled, type CancellationToken } from '../cancellation';
-import { NativeAnalysisError } from '../errors';
+import { LimitExceededError, NativeAnalysisError } from '../errors';
+import { MAX_IN_MEMORY_BYTES } from '../limits';
 import type { FileMetadata, SampleValue, SchemaField } from '../types';
 import { decodeArrowSchema, type ArrowField } from './arrowSchema';
 
@@ -45,18 +46,66 @@ export async function loadHyparquet(): Promise<HyparquetModule> {
  * here so no extra dependency (or WebAssembly payload) is needed. Codecs Node
  * cannot decompress raise a typed error instead of returning wrong data.
  */
-export function buildCompressors(): Record<string, (input: Uint8Array, outputLength: number) => Uint8Array> {
+export function buildCompressors(
+    snappyUncompress?: (input: Uint8Array, output: Uint8Array) => void,
+): Record<string, (input: Uint8Array, outputLength: number) => Uint8Array> {
+    // Every codec decompresses into at most the page header's declared size
+    // (which `hyparquet` then requires to match exactly), so a decompression
+    // bomb or a forged header cannot grow the extension host without bound.
+    const bounded = (
+        decompress: (input: Buffer, maxOutputLength: number) => Buffer,
+    ) => (input: Uint8Array, outputLength: number): Uint8Array => {
+        const limit = pageOutputLimit(outputLength);
+        try {
+            return new Uint8Array(decompress(Buffer.from(input), limit));
+        } catch (error) {
+            if (error instanceof RangeError) {
+                throw new LimitExceededError(
+                    'A Parquet page decompresses to more than its declared size',
+                );
+            }
+            throw error;
+        }
+    };
     const compressors: Record<string, (input: Uint8Array, outputLength: number) => Uint8Array> = {
-        GZIP: (input) => new Uint8Array(zlib.gunzipSync(Buffer.from(input))),
-        BROTLI: (input) => new Uint8Array(zlib.brotliDecompressSync(Buffer.from(input))),
+        GZIP: bounded((input, maxOutputLength) => zlib.gunzipSync(input, { maxOutputLength })),
+        BROTLI: bounded((input, maxOutputLength) =>
+            zlib.brotliDecompressSync(input, { maxOutputLength }),
+        ),
     };
     const zstd = (zlib as unknown as {
-        zstdDecompressSync?: (buffer: Buffer) => Buffer;
+        zstdDecompressSync?: (buffer: Buffer, options?: { maxOutputLength?: number; }) => Buffer;
     }).zstdDecompressSync;
     if (typeof zstd === 'function') {
-        compressors.ZSTD = (input) => new Uint8Array(zstd(Buffer.from(input)));
+        compressors.ZSTD = bounded((input, maxOutputLength) => zstd(input, { maxOutputLength }));
+    }
+    if (snappyUncompress !== undefined) {
+        // `hyparquet` preallocates the header's declared size for SNAPPY, so
+        // the declared size itself must be bounded before that allocation.
+        compressors.SNAPPY = (input, outputLength) => {
+            pageOutputLimit(outputLength);
+            const output = new Uint8Array(outputLength);
+            snappyUncompress(input, output);
+            return output;
+        };
     }
     return compressors;
+}
+
+/** Validate a page header's uncompressed size and return a zlib output cap. */
+function pageOutputLimit(outputLength: number): number {
+    if (!Number.isSafeInteger(outputLength) || outputLength < 0) {
+        throw new NativeAnalysisError(
+            'malformed_input',
+            'A Parquet page header declares an invalid uncompressed size',
+        );
+    }
+    if (outputLength > MAX_IN_MEMORY_BYTES) {
+        throw new LimitExceededError('A Parquet page is too large to decompress safely');
+    }
+    // zlib rejects a zero cap; an empty page still fails hyparquet's length check
+    // if anything is produced.
+    return Math.max(outputLength, 1);
 }
 
 const TIME_UNIT_NAMES: Readonly<Record<string, string>> = Object.freeze({
@@ -139,8 +188,11 @@ export function parquetTypeName(node: SchemaTree): string {
             if (logical?.type === 'DATE' || converted === 'DATE') {
                 return 'date32[day]';
             }
-            if (logical?.type === 'TIME' || converted === 'TIME_MILLIS') {
+            if (logical?.type === 'TIME') {
                 return `time32[${logicalUnit(logical)}]`;
+            }
+            if (converted === 'TIME_MILLIS') {
+                return 'time32[ms]';
             }
             if (logical?.type === 'DECIMAL' || converted === 'DECIMAL') {
                 return decimalName(element, logical);
@@ -164,8 +216,11 @@ export function parquetTypeName(node: SchemaTree): string {
             }
             if (converted === 'TIMESTAMP_MILLIS') { return 'timestamp[ms]'; }
             if (converted === 'TIMESTAMP_MICROS') { return 'timestamp[us]'; }
-            if (logical?.type === 'TIME' || converted === 'TIME_MICROS') {
+            if (logical?.type === 'TIME') {
                 return `time64[${logicalUnit(logical)}]`;
+            }
+            if (converted === 'TIME_MICROS') {
+                return 'time64[us]';
             }
             if (logical?.type === 'DECIMAL' || converted === 'DECIMAL') {
                 return decimalName(element, logical);
@@ -417,7 +472,7 @@ export async function readParquetPreview(
             metadata: footer.metadata,
             rowStart: 0,
             rowEnd: Math.min(maxRows, footer.rowCount),
-            compressors: buildCompressors(),
+            compressors: buildCompressors(hyparquet.snappyUncompress),
         });
         for (const row of raw) {
             rows.push(columnNames.map((name) => parquetCellToSample(row[name])));

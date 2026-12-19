@@ -160,9 +160,9 @@ async function replayLog(
             if (action.metaData && typeof action.metaData === 'object') {
                 state.metaData = action.metaData as Record<string, unknown>;
             } else if (action.add && typeof action.add === 'object') {
-                const add = action.add as { path?: unknown; stats?: unknown; };
+                const add = action.add as { path?: unknown; stats?: unknown; deletionVector?: unknown; };
                 const key = String(add.path ?? '');
-                const records = readNumRecords(add.stats);
+                const records = liveRecords(readNumRecords(add.stats), add.deletionVector);
                 if (records === null) {
                     state.statsComplete = false;
                 } else {
@@ -175,6 +175,30 @@ async function replayLog(
         }
     }
     return state;
+}
+
+/**
+ * Rows still live in a data file: `numRecords` counts the physical rows, so a
+ * deletion vector's cardinality is subtracted. An unreadable vector makes the
+ * count unknown rather than overstated.
+ */
+function liveRecords(records: number | null, deletionVector: unknown): number | null {
+    if (records === null || deletionVector === undefined || deletionVector === null) {
+        return records;
+    }
+    if (typeof deletionVector !== 'object') {
+        return null;
+    }
+    const cardinality = (deletionVector as { cardinality?: unknown; }).cardinality;
+    if (
+        typeof cardinality !== 'number' ||
+        !Number.isSafeInteger(cardinality) ||
+        cardinality < 0 ||
+        cardinality > records
+    ) {
+        return null;
+    }
+    return records - cardinality;
 }
 
 function readNumRecords(stats: unknown): number | null {
