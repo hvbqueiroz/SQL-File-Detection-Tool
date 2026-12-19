@@ -173,6 +173,29 @@ export function metadataForDisplay(
     };
 }
 
+/** Placeholder metadata for a file that could not be resolved or analysed. */
+function unanalyzedMetadata(filePath: string, error: string): FileMetadata {
+    return {
+        file_path: filePath,
+        file_name: path.basename(filePath),
+        file_type: 'unknown',
+        file_size: 0,
+        schema: null,
+        row_count: null,
+        column_count: null,
+        delimiter: null,
+        encoding: 'binary',
+        encoding_confidence: 0,
+        codepage: '',
+        has_header: false,
+        compression: null,
+        nullable_columns: [],
+        parquet_metadata: null,
+        delta_metadata: null,
+        error,
+    };
+}
+
 function localLocationLabel(
     absolutePath: string,
     workspaceFolders: readonly string[],
@@ -2102,19 +2125,34 @@ export class UiController {
         reportProgress('Preparing export…');
         try {
             for (let index = 0; index < budget; index += 1) {
-                const registered = await this.store.identifyFile(files[index].id);
-                if (!isCurrent()) {
-                    return;
+                let registered: RegisteredFile | undefined;
+                let metadata: FileMetadata;
+                try {
+                    registered = await this.store.identifyFile(files[index].id);
+                    if (!isCurrent()) {
+                        return;
+                    }
+                    if (!registered) {
+                        continue;
+                    }
+                    reportProgress(`Analyzing ${files[index].label} (${index + 1}/${budget})…`);
+                    metadata = await this.service.analyze({
+                        filePath: registered.absolutePath,
+                        allowedRoot: registered.allowedRoot,
+                        token: token.token,
+                    });
+                } catch (error) {
+                    if (error instanceof CancellationError || !isCurrent()) {
+                        throw error;
+                    }
+                    // A file that vanished or became unreadable is reported as
+                    // failed rather than aborting the other files' export.
+                    registered ??= this.store.lookup(files[index].id);
+                    if (!registered) {
+                        continue;
+                    }
+                    metadata = unanalyzedMetadata(registered.absolutePath, describeError(error));
                 }
-                if (!registered) {
-                    continue;
-                }
-                reportProgress(`Analyzing ${files[index].label} (${index + 1}/${budget})…`);
-                const metadata = await this.service.analyze({
-                    filePath: registered.absolutePath,
-                    allowedRoot: registered.allowedRoot,
-                    token: token.token,
-                });
                 if (!isCurrent()) {
                     return;
                 }

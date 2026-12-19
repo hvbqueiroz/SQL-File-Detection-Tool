@@ -3121,6 +3121,30 @@ test('export all keeps folder-relative paths when another file in the layout fai
     }
 });
 
+test('export all reports a vanished file as failed and keeps the survivor name in request order', async () => {
+    const record = recorder();
+    const csv = path.join(record.downloadDir, 'sales.csv');
+    const tsv = path.join(record.downloadDir, 'sales.tsv');
+    fs.writeFileSync(csv, 'id,value\n1,2\n');
+    fs.writeFileSync(tsv, 'id\tvalue\n1\t2\n');
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([csv, tsv]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        fs.rmSync(csv);
+        await ui.handle({ type: 'exportAllSql' });
+        assert.equal(snapshot(record).error, null);
+        const sql = record.saved[0].content;
+        assert.match(sql, /CREATE TABLE \[dbo\]\.\[sales_2\]/);
+        assert.doesNotMatch(sql, /CREATE TABLE \[dbo\]\.\[sales\]\s/);
+        assert.match(snapshot(record).notice ?? '', /sales\.csv/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
 test('a platform change keeps public access for a retained Azure location and clears stale remote state', async () => {
     const record = recorder();
     const ui = controller(record);
