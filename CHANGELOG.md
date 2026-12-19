@@ -11,6 +11,7 @@
 - Export all gives files with the same name in different folders distinct
   tables, points each file at its own storage path, and skips files whose
   analysis failed or whose shared objects conflict, listing them in the notice.
+  A missing or failed file no longer aborts the export or renames other tables.
 - Default external file format names now reflect the delimiter, header,
   encoding, and compression so different layouts no longer share one name.
 

@@ -192,6 +192,8 @@ export class AppStateStore {
     private snapshot: AppStateSnapshot;
     private readonly listeners = new Set<StateListener>();
     private readonly registry = new Map<string, RegisteredFile>();
+    /** Settings identities validated this session, keyed by listed path. */
+    private readonly knownIdentities = new Map<string, string>();
     private readonly fileSettings = new FileSettingsHistory();
     private workspaceFolders: readonly string[];
 
@@ -345,6 +347,7 @@ export class AppStateStore {
         }
         const canonical = path.normalize(reference.realPath);
         const settingsIdentity = settingsIdentityOf(canonical);
+        this.knownIdentities.set(path.normalize(current.absolutePath), settingsIdentity);
         if (current.settingsIdentity === settingsIdentity) {
             return current;
         }
@@ -366,6 +369,10 @@ export class AppStateStore {
         }
         if (file.settingsIdentity) {
             return file;
+        }
+        const known = this.knownIdentities.get(path.normalize(file.absolutePath));
+        if (known) {
+            return { ...file, settingsIdentity: known };
         }
         // Resolve the surviving parent so links match identifyFile's real path.
         const parent = await fs.promises.realpath(path.dirname(file.absolutePath))
