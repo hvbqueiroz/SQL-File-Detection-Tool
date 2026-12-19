@@ -10,6 +10,7 @@ import {
     sourceReadiness,
     suggestedObjectNames,
 } from '../quickAnalyze';
+import { defaultExternalFormatName } from '../native/sql/generatorHelpers';
 
 function csv(overrides: Partial<FileMetadata> = {}): FileMetadata {
     return {
@@ -90,6 +91,26 @@ test('source readiness derives Azure base, relative path, names, and anonymous c
             'create_external_file_format',
         ],
     );
+});
+
+test('source readiness shows the same default format name the script creates', () => {
+    const tsv = csv({ file_name: 'sales.tsv', delimiter: '\t' });
+    const source = sourceReadiness({
+        sourceKind: 'azure',
+        storageUrl: 'https://acct.blob.core.windows.net/raw/folder/sales.tsv',
+        fileName: 'sales.tsv',
+        fileType: 'csv',
+        dataSource: 'ds_acct_raw',
+        credentialName: '',
+        formatName: '',
+        metadata: tsv,
+        authMethod: 'public',
+        platform: 'azure_sql_db',
+        selectedStatement: 'create_external_table',
+    });
+    const format = source.objects.find((object) => object.kind === 'file_format');
+    assert.equal(format?.name, defaultExternalFormatName(tsv));
+    assert.match(format?.name ?? '', /^ff_csv_[0-9a-f]{8}_format$/);
 });
 
 test('local sources never invent cloud external objects', () => {

@@ -10,6 +10,11 @@ import {
     normalizeDataSourceType,
     normalizeGuidedAuthMethod,
 } from '../../native/sql/credentialWizard';
+import {
+    azureVirtualizationParts,
+    fabricOnelakeParts,
+    sqlServerStorageParts,
+} from '../../native/sql/storage';
 
 test('offers only platform-supported external data sources', () => {
     assert.deepEqual(
@@ -105,6 +110,41 @@ test('infers source types and uses safe source-specific placeholders', () => {
     assert.equal(
         effectiveStorageUrl('azure_sql_db', 'azure_data_lake', '', 'data.csv'),
         'adls://<container>@<storage_account>.dfs.core.windows.net/data.csv',
+    );
+});
+
+test('placeholder storage URLs keep special file names intact in SQL paths', () => {
+    const cases: Array<[string, string]> = [
+        ['sales#2026.csv', 'sales#2026.csv'],
+        ['q?1.csv', 'q?1.csv'],
+        ['sales%202026.csv', 'sales%202026.csv'],
+        ['my file.csv', 'my file.csv'],
+    ];
+    for (const [name, expected] of cases) {
+        assert.equal(
+            azureVirtualizationParts(effectiveStorageUrl('azure_sql_db', 'azure_blob', '', name), 'x')[1],
+            expected,
+        );
+        assert.equal(
+            fabricOnelakeParts(effectiveStorageUrl('fabric_sql_db', 'fabric_onelake', '', name), 'x')[1],
+            expected,
+        );
+        assert.equal(
+            sqlServerStorageParts(
+                effectiveStorageUrl('sql_server_2022', 's3', '', name),
+                'x',
+                'sql_server_2022',
+            )[1],
+            `<bucket>/${expected}`,
+        );
+    }
+    assert.equal(
+        effectiveStorageUrl('azure_sql_db', 'azure_blob', '', '<file>'),
+        'abs://<container>@<storage_account>.blob.core.windows.net/<file>',
+    );
+    assert.equal(
+        fabricOnelakeParts(effectiveStorageUrl('fabric_sql_db', 'fabric_onelake', '', '<file>'), 'x')[0],
+        'abfss://<workspace_id>@onelake.dfs.fabric.microsoft.com/<item_id>/Files',
     );
 });
 

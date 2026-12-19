@@ -267,6 +267,7 @@ async function analyzeNdjsonCandidate(
     const accumulator = new JsonSchemaAccumulator();
     let rowCount = 0;
     let invalidLines = 0;
+    let blankLines = 0;
     let processed = 0;
 
     for await (const rawLine of readLines(filePath, {
@@ -280,6 +281,9 @@ async function analyzeNdjsonCandidate(
         }
         const line = rawLine.trim();
         if (line.length === 0) {
+            // SQL Server's row framing still returns these (as a lone CR in
+            // CRLF files, or tabs/spaces), and OPENJSON rejects them.
+            blankLines += 1;
             continue;
         }
         let node: JsonNode;
@@ -311,7 +315,11 @@ async function analyzeNdjsonCandidate(
     }
 
     const result = accumulator.build('ndjson', rowCount, false);
+    if (blankLines > 0) {
+        result.json_blank_lines = blankLines;
+    }
     if (invalidLines > 0) {
+        result.json_invalid_lines = invalidLines;
         appendWarning(
             result,
             `Skipped ${invalidLines} invalid NDJSON line${invalidLines === 1 ? '' : 's'}.`,

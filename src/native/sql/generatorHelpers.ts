@@ -14,6 +14,7 @@
 import type { GeneratorMetadata, SchemaField, TargetPlatform } from '../types';
 import { TARGET_TABLE_MAX_COLUMNS } from '../limits';
 import {
+    affixedIdentifier,
     escapeIdentifier,
     padRight,
     quoteJsonPath,
@@ -153,6 +154,38 @@ export function displayFileName(metadata: GeneratorMetadata): string {
 }
 
 /**
+ * Whether the delimited file's first row is a header.
+ *
+ * One shared answer for every reader: `OPENROWSET`/`BULK INSERT` (`FIRSTROW`)
+ * and `CREATE EXTERNAL FILE FORMAT` (`FIRST_ROW`) must skip the same rows for
+ * the same metadata. A missing `has_header` defaults to true, as the Python
+ * generator does for its readers.
+ */
+export function csvHasHeader(metadata: GeneratorMetadata): boolean {
+    const firstRow = metadata.parser_overrides?.firstRow;
+    return firstRow === undefined ? metadata.has_header ?? true : firstRow > 1;
+}
+
+/**
+ * Render a row terminator or quote character for a T-SQL string literal.
+ *
+ * {@link quoteLiteral} collapses control characters to a space, which would
+ * silently turn a real CR/LF/TAB override into `' '`. A single control
+ * character therefore becomes the hexadecimal form that `ROWTERMINATOR`,
+ * `FIELDQUOTE` and `STRING_DELIMITER` accept (`'0x0a'`, `'0x09'`), and a
+ * longer value spells TAB/CR/LF with the documented backslash escapes
+ * (`'\r\n'`). Hex is used for a lone LF because `'\n'` means CRLF to
+ * `BULK INSERT`.
+ */
+export function terminatorLiteral(value: string): string {
+    // eslint-disable-next-line no-control-regex
+    if (value.length === 1 && /[\x00-\x1f]/.test(value)) {
+        return `0x${value.charCodeAt(0).toString(16).padStart(2, '0')}`;
+    }
+    return quoteLiteral(displayDelimiter(value));
+}
+
+/**
  * Build the shared CSV reader options from detected file metadata.
  *
  * Emits `FORMAT`, `FIRSTROW`, `FIELDTERMINATOR`, `ROWTERMINATOR` and
@@ -171,9 +204,7 @@ export function csvReaderOptions(
 
     const overrides = metadata.parser_overrides;
     const delimiter = stringOr(overrides?.fieldDelimiter ?? metadata.delimiter, ',');
-    const hasHeader = overrides?.firstRow === undefined
-        ? metadata.has_header ?? true
-        : overrides.firstRow > 1;
+    const hasHeader = csvHasHeader(metadata);
     const firstRow = overrides?.firstRow ?? (hasHeader ? 2 : 1);
     const encoding = stringOr(metadata.encoding, 'utf-8').toUpperCase();
     const codepage = stringOr(overrides?.codepage ?? metadata.codepage, '65001');
@@ -190,20 +221,34 @@ export function csvReaderOptions(
                 ? '        -- skip the header row'
                 : '        -- no header row detected'),
         `${pad}${padRight('FIELDTERMINATOR', width)} = '${delimEscaped}',`,
-        `${pad}${padRight('ROWTERMINATOR', width)} = '${quoteLiteral(rowTerminator)}',` +
+        `${pad}${padRight('ROWTERMINATOR', width)} = '${terminatorLiteral(rowTerminator)}',` +
             (overrides?.rowTerminator === undefined
                 ? "        -- LF (use '0x0d0a' for CRLF)"
                 : '        -- user override'),
         ...(overrides?.quoteCharacter === undefined
             ? []
             : [
-                  `${pad}${padRight('FIELDQUOTE', width)} = '${quoteLiteral(
+                  `${pad}${padRight('FIELDQUOTE', width)} = '${terminatorLiteral(
                       overrides.quoteCharacter,
                   )}',`,
               ]),
         `${pad}${padRight('CODEPAGE', width)} = '${quoteLiteral(codepage)}'${tail}` +
             `  -- ${sqlComment(encoding)}`,
     ];
+}
+
+/**
+ * The per-line document handed to OPENJSON when reading NDJSON row by row.
+ *
+ * When analysis skipped malformed or blank lines, OPENJSON would otherwise
+ * fail on the first one. `OPENJSON(NULL)` returns no rows, and a CASE expression (unlike a
+ * WHERE filter) cannot be reordered after the parse by the optimizer.
+ */
+export function ndjsonDocument(metadata: GeneratorMetadata, expression: string): string {
+    const skipped = (metadata.json_invalid_lines ?? 0) + (metadata.json_blank_lines ?? 0);
+    return metadata.json_format === 'ndjson' && Number.isFinite(skipped) && skipped > 0
+        ? `CASE WHEN ISJSON(${expression}) = 1 THEN ${expression} END`
+        : expression;
 }
 
 /**
@@ -518,9 +563,7 @@ export function determineFormatConfig(
             metadata.parser_overrides?.fieldDelimiter ?? metadata.delimiter,
             ',',
         );
-        const hasHeader = metadata.parser_overrides?.firstRow === undefined
-            ? metadata.has_header ?? false
-            : metadata.parser_overrides.firstRow > 1;
+        const hasHeader = csvHasHeader(metadata);
         return formatConfig({
             format_type: 'DELIMITEDTEXT',
             field_terminator: delimiter.split('\t').join('\\t'),
@@ -585,6 +628,70 @@ export function determineFormatConfig(
 /** Column names as a plain list, used by best-practice validation SQL. */
 export function schemaColumnNames(schema: readonly SchemaField[]): string[] {
     return schema.map(([name]) => name);
+}
+
+/** FNV-1a (32-bit) over UTF-16 code units, as 8 lowercase hex digits. */
+function shortHash(value: string): string {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < value.length; index++) {
+        hash ^= value.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * Default `CREATE EXTERNAL FILE FORMAT` name when the caller gives none.
+ *
+ * CSV and TSV (or a UTF-16 / headerless CSV) share `file_type = 'csv'` but
+ * need different format options, so a single `ff_csv_format` name would make
+ * a multi-file script define one format and silently reuse it for the other.
+ * The common comma / double-quote / header / UTF-8 layout keeps the plain
+ * `ff_csv_format`; any other delimited layout gets a short deterministic
+ * suffix derived from its effective options. The type is the effective one
+ * (parser overrides included), and compressed columnar formats are suffixed
+ * the same way when their DATA_COMPRESSION differs from the writer default.
+ */
+export function defaultExternalFormatName(metadata: GeneratorMetadata): string {
+    const fileType = stringOr(
+        metadata.parser_overrides?.format ?? metadata.file_type,
+        'csv',
+    );
+    const base = `ff_${fileType}_format`;
+    const config = determineFormatConfig(metadata);
+    let key: string | null = null;
+    if (fileType === 'csv' && config.format_type === 'DELIMITEDTEXT') {
+        const canonical =
+            config.field_terminator === ',' &&
+            config.string_delimiter === '"' &&
+            config.first_row === 2 &&
+            config.encoding === 'UTF8' &&
+            config.date_format === null &&
+            !config.use_type_default;
+        if (!canonical) {
+            key = JSON.stringify([
+                config.field_terminator,
+                config.string_delimiter,
+                config.first_row,
+                config.encoding,
+                config.date_format,
+                config.use_type_default,
+            ]);
+        }
+    } else if (config.format_type === 'DELIMITEDTEXT') {
+        if (config.encoding !== 'UTF8') {
+            key = JSON.stringify([config.format_type, config.field_terminator, config.encoding]);
+        }
+    } else if (['PARQUET', 'ORC', 'RCFILE'].includes(config.format_type)) {
+        // Parquet writers default to Snappy; ORC's default ZLIB and an
+        // uncompressed file both map to no DATA_COMPRESSION.
+        const defaultCompression =
+            config.format_type === 'PARQUET' ? COMPRESSION_CODECS.SNAPPY : null;
+        if (config.data_compression !== defaultCompression) {
+            key = JSON.stringify([config.format_type, config.data_compression]);
+        }
+    }
+    return key === null ? base : `ff_${fileType}_${shortHash(key)}_format`;
 }
 
 /**
@@ -675,7 +782,7 @@ export function credentialIdentifier(
     dataSource: string,
     credentialName?: string | null,
 ): string {
-    return escapeIdentifier(credentialName || `cred_${dataSource}`);
+    return escapeIdentifier(credentialName || affixedIdentifier(dataSource, 'cred_', ''));
 }
 
 /** Return the master key section, which secret-free methods do not need. */

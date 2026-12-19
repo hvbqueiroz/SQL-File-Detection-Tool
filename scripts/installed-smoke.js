@@ -42,9 +42,10 @@ function cliScript(executable, platform = process.platform) {
             }
         }
     }
+    const paths = platform === 'win32' ? path.win32 : path.posix;
     return platform === 'darwin'
-        ? path.resolve(executable, '../../Resources/app/out/cli.js')
-        : path.resolve(executable, '../resources/app/out/cli.js');
+        ? paths.resolve(executable, '../../Resources/app/out/cli.js')
+        : paths.resolve(executable, '../resources/app/out/cli.js');
 }
 
 function resolveExecutable(candidate, platform = process.platform) {

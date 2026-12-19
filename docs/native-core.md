@@ -488,6 +488,13 @@ stale.
 generator itself because they are environment-dependent or nondeterministic.
 `native_support` is native-only and additive.
 
+Two behaviours differ from pandas without affecting any committed fixture.
+A delimited column containing a non-empty missing-value token such as `NA` or
+`NULL` is inferred as text, because `BULK INSERT` and `OPENROWSET` load those
+tokens literally and a numeric or `BIT` column would reject them; only an empty
+field is treated as a safe `NULL`. Explicit NDJSON files that contain malformed
+lines report the skipped count as `json_invalid_lines` (omitted when zero).
+
 ---
 
 ## Test suites

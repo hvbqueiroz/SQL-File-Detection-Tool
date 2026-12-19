@@ -8,7 +8,12 @@
 
 import type { GeneratorMetadata, TargetPlatform } from '../types';
 import { pythonStringRepr } from '../analysis/jsonValue';
-import { displayDelimiter, escapeIdentifier, sqlComment } from './escaping';
+import {
+    affixedIdentifier,
+    displayDelimiter,
+    escapeIdentifier,
+    sqlComment,
+} from './escaping';
 import { DEFAULT_TARGET_PLATFORM } from './typeMapping';
 
 /** Render a list of strings the way Python's `str(list)` would. */
@@ -151,7 +156,8 @@ export function bestPracticesValidationSql(
     schemaName = 'dbo',
 ): string[] {
     const schema = Array.isArray(metadata.schema) ? metadata.schema : [];
-    const cols = schema.slice(0, 3).map(([col]) => escapeIdentifier(col));
+    const rawCols = schema.slice(0, 3).map(([col]) => col);
+    const cols = rawCols.map((col) => escapeIdentifier(col));
     const selectCols = cols.length > 0 ? cols.map((c) => `[${c}]`).join(', ') : '*';
     const safeTable = escapeIdentifier(tableName);
     const safeSchema = escapeIdentifier(schemaName || 'dbo');
@@ -168,8 +174,11 @@ export function bestPracticesValidationSql(
     ];
 
     if (cols.length > 0) {
-        const nullChecks = cols
-            .map((c) => `SUM(CASE WHEN [${c}] IS NULL THEN 1 ELSE 0 END) AS [${c}_nulls]`)
+        const nullChecks = rawCols
+            .map((raw, index) => {
+                const alias = escapeIdentifier(affixedIdentifier(raw, '', '_nulls'));
+                return `SUM(CASE WHEN [${cols[index]}] IS NULL THEN 1 ELSE 0 END) AS [${alias}]`;
+            })
             .join(', ');
         lines.push('', '-- 3. Null distribution check', `SELECT ${nullChecks} FROM ${target};`);
     }

@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## [1.1.25] - 2026-12-19
+
+### Changed
+
+- The extension now runs in Restricted Mode (untrusted workspaces). It only
+  parses files you select and never executes workspace content.
+- Export all gives files with the same name in different folders distinct
+  tables, points each file at its own storage path, and skips files whose
+  analysis failed or whose shared objects conflict, listing them in the notice.
+  A missing or failed file no longer aborts the export or renames other tables.
+- Default external file format names now reflect the delimiter, header,
+  encoding, and compression so different layouts no longer share one name.
+
+### Fixed
+
+- JSON scripts no longer modify the document before the INSERT, load every
+  NDJSON line instead of one, expand nested values in single-object documents,
+  and skip malformed or blank NDJSON lines the analysis skipped.
+- CSV columns containing `NA`, `NULL`, or similar tokens are typed as text so
+  direct loads do not fail converting them.
+- Folder storage URLs, file names with spaces, `#`, or `%`, and OneLake or
+  container names with special characters produce correct storage paths.
+- Derived object names stay within SQL Server's 128-character limit; public
+  containers on SQL Server 2019 no longer get a credential; parser overrides
+  using real line breaks or tabs are no longer turned into spaces; `TIMESTAMP`
+  and `ROWVERSION` are rejected as column type overrides.
+- Delta row counts account for deletion vectors, Iceberg uses the current schema
+  and partition spec, legacy Parquet `TIME_MICROS` maps to `TIME(6)`, and Arrow
+  intervals no longer map to `TIME` or `INT`.
+- Crafted Excel and Parquet files can no longer exhaust memory, while Excel
+  sheets with formatting out to the last column still open.
+- Changing the preview row count no longer cancels analysis or Export all, and
+  Export all no longer leaves the panel busy.
+
 ## [1.1.22] - 2026-09-27
 
 ### Added

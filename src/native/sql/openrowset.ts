@@ -26,6 +26,7 @@ import {
     azureBulkStorageParts,
     azureVirtualizationParts,
     fabricOnelakeParts,
+    singleFileStorageUrl,
     sqlServerStorageParts,
     storageUrlKind,
     storageUrlSupportedByPlatform,
@@ -35,6 +36,7 @@ import {
     generateColumnDefinitions,
     generateOpenjsonColumns,
     jsonRowFrameOptions,
+    ndjsonDocument,
     jsonSingleLobOptions,
     singleLobKeyword,
     notSupportedMessage,
@@ -71,9 +73,13 @@ export function generateOpenrowset(
     options: OpenrowsetOptions,
 ): string {
     const targetPlatform = options.targetPlatform;
-    const storageUrl = options.storageUrl ?? null;
-    const dataSource = options.dataSource ?? 'MyDataSource';
     const fileType = stringOr(metadata.file_type, 'csv');
+    // Delta reads the table folder; every other reader needs exactly one file,
+    // so a folder URL is pointed at the analyzed file.
+    const storageUrl = fileType === 'delta'
+        ? options.storageUrl ?? null
+        : singleFileStorageUrl(options.storageUrl, displayFileName(metadata));
+    const dataSource = options.dataSource ?? 'MyDataSource';
     const exceedsColumnLimit = exceedsTargetTableColumnLimit(metadata);
     const wideJson = exceedsColumnLimit && fileType === 'json';
 
@@ -223,7 +229,7 @@ function ndjsonCloudLines(
     if (cols.length > 0) {
         lines.push(
             ') WITH (doc NVARCHAR(MAX)) AS [src]  -- LF: one document per line',
-            'CROSS APPLY OPENJSON([src].doc)',
+            `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, '[src].doc')})`,
             'WITH (',
             cols.join(',\n'),
             ') AS [j];',
@@ -251,7 +257,7 @@ function ndjsonLocalLines(
     if (cols.length > 0) {
         lines.push(
             ') WITH (doc NVARCHAR(MAX)) AS [src]  -- LF: one document per line',
-            'CROSS APPLY OPENJSON([src].doc)',
+            `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, '[src].doc')})`,
             'WITH (',
             cols.join(',\n'),
             ') AS [j];',
@@ -459,13 +465,13 @@ function openrowsetFabric(
         const openjsonCols = generateOpenjsonColumns(metadata, 4);
         if (openjsonCols.length > 0) {
             lines.push(
-                'CROSS APPLY OPENJSON(src.json_doc)',
+                `CROSS APPLY OPENJSON(${ndjsonDocument(metadata, 'src.json_doc')})`,
                 'WITH (',
                 openjsonCols.join(',\n'),
                 ') AS j;',
             );
         } else {
-            lines.push('CROSS APPLY OPENJSON(src.json_doc) AS j;');
+            lines.push(`CROSS APPLY OPENJSON(${ndjsonDocument(metadata, 'src.json_doc')}) AS j;`);
         }
         return lines.join('\n');
     }

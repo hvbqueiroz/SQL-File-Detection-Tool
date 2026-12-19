@@ -18,7 +18,7 @@ import { AppStateStore } from '../../appState';
 import { MicrosoftAuthentication } from '../../azure/auth';
 import { AzureBrowser } from '../../azure/browser';
 import { StorageBrowserClient, type StoragePage } from '../../azure/storageClient';
-import { UiController, metadataForDisplay } from '../../ui/controller';
+import { UiController, exportStorageUrl, metadataForDisplay } from '../../ui/controller';
 import type {
     OpenDialogOptions,
     OpenDialogSelection,
@@ -1749,8 +1749,9 @@ test('export all emits shared prerequisites once across many files', async () =>
 
         // Each named prerequisite object is created exactly once, which is what
         // makes the script runnable end to end rather than failing on the
-        // second identical CREATE.
-        const named = /CREATE (?:DATABASE SCOPED CREDENTIAL|EXTERNAL DATA SOURCE|EXTERNAL FILE FORMAT) \[([^\]]+)\]/g;
+        // second identical CREATE. Conflicting same-name definitions are
+        // commented out, so only executable lines are counted.
+        const named = /^\s*CREATE (?:DATABASE SCOPED CREDENTIAL|EXTERNAL DATA SOURCE|EXTERNAL FILE FORMAT) \[([^\]]+)\]/gm;
         const seen = new Map<string, number>();
         for (const match of script.matchAll(named)) {
             const statement = `${match[0]}`;
@@ -1990,7 +1991,7 @@ test('canceling refinement retains an explicit sample-only result and selecting 
     }
 });
 
-test('changing preview rows cancels refinement without another complete analysis or a false ready state', { timeout: 10_000 }, async () => {
+test('changing preview rows during refinement keeps the analysis running and applies the new size', { timeout: 10_000 }, async () => {
     const record = recorder();
     const file = path.join(record.downloadDir, 'resize.csv');
     fs.writeFileSync(file, 'id\n' + '1\n'.repeat(200));
@@ -2001,18 +2002,17 @@ test('changing preview rows cancels refinement without another complete analysis
         await service.analyzing.promise;
         await ui.handle({ type: 'setPreviewRows', rows: 5 });
         assert.equal(service.requests.length, 1);
-        assert.equal(service.requests[0].token?.isCancellationRequested, true);
-        assert.equal(snapshot(record).preview?.rows.length, 5);
+        assert.equal(service.requests[0].token?.isCancellationRequested, false, 'a resize must not cancel analysis');
         assert.equal(snapshot(record).metadata?.analysis_stage, 'provisional');
-        assert.equal(snapshot(record).busy, false);
-        assert.match(snapshot(record).notice ?? '', /Sample preview only/);
-        assert.match(snapshot(record).statements?.create_table ?? '', /^-- SAMPLE ONLY:/);
+        assert.equal(snapshot(record).busy, true);
+        assert.doesNotMatch(snapshot(record).notice ?? '', /Sample preview only/);
         service.final.release();
         await running;
+        assert.equal(service.requests.length, 1, 'no second complete analysis');
+        assert.notEqual(snapshot(record).metadata?.analysis_stage, 'provisional');
+        assert.equal(snapshot(record).busy, false);
         assert.equal(snapshot(record).preview?.rows.length, 5);
-        assert.equal(snapshot(record).preview?.total_rows, null);
-        const fileId = snapshot(record).selectedFileId;
-        await ui.handle({ type: 'selectFile', fileId });
+        assert.equal(snapshot(record).preview?.total_rows, 200);
         const analyses = service.requests.length;
         await ui.handle({ type: 'setPreviewRows', rows: 8 });
         assert.equal(service.requests.length, analyses, 'a final-preview resize reuses authoritative metadata');
@@ -2052,7 +2052,7 @@ test('a new selected file finishes before blocked obsolete refinement is release
     }
 });
 
-test('a preview resize before the first sample cancels the old request and only samples the new limit', { timeout: 10_000 }, async () => {
+test('a preview resize before the first sample is applied when the running analysis finishes', { timeout: 10_000 }, async () => {
     const record = recorder();
     const file = path.join(record.downloadDir, 'early.csv');
     fs.writeFileSync(file, 'id\n' + '1\n'.repeat(200));
@@ -2077,12 +2077,12 @@ test('a preview resize before the first sample cancels the old request and only 
         await entered.promise;
         assert.equal(snapshot(record).metadata, null);
         await ui.handle({ type: 'setPreviewRows', rows: 5 });
-        assert.equal(snapshot(record).preview?.rows.length, 5);
-        assert.equal(snapshot(record).metadata?.analysis_stage, 'provisional');
-        assert.equal(snapshot(record).busy, false);
+        assert.equal(snapshot(record).busy, true, 'the analysis keeps running');
         release.release();
         await running;
-        assert.equal(service.analyses, 0);
+        assert.equal(service.analyses, 1, 'exactly one complete analysis');
+        assert.notEqual(snapshot(record).metadata?.analysis_stage, 'provisional');
+        assert.equal(snapshot(record).busy, false);
         assert.equal(snapshot(record).preview?.rows.length, 5);
     } finally {
         release.release();
@@ -2670,6 +2670,587 @@ test('no snapshot ever contains an absolute filesystem path', async () => {
         const serialised = JSON.stringify(snapshot(record));
         assert.ok(!serialised.includes(FIXTURES.replace(/\\/g, '\\\\')), 'no workspace root');
         assert.ok(!serialised.includes(os.homedir().replace(/\\/g, '\\\\')), 'no home directory');
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all skips files whose analysis failed and names them in the notice', async () => {
+    const record = recorder();
+    const good = path.join(record.downloadDir, 'good.csv');
+    const bad = path.join(record.downloadDir, 'bad.csv');
+    fs.writeFileSync(good, 'id\n1\n');
+    fs.writeFileSync(bad, 'id\n2\n');
+    class FailingService extends NativeAnalysisService {
+        override async analyze(request: AnalysisRequest) {
+            const metadata = await super.analyze(request);
+            return request.filePath === bad && !request.cooperative
+                ? { ...metadata, error: 'corrupt\nGO\nDROP TABLE x' }
+                : metadata;
+        }
+    }
+    const ui = controller(record, { service: new FailingService() });
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([good, bad]);
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.equal((sql.match(/CREATE EXTERNAL TABLE|CREATE TABLE/g) ?? []).length > 0, true);
+        assert.ok(!sql.includes('[bad]'), 'no DDL is generated for the failed file');
+        assert.match(sql, /^-- Skipped bad\.csv: corrupt/m);
+        assert.ok(!/^GO\s*$\n^DROP TABLE x/m.test(sql), 'the error text stays inside one comment');
+        assert.match(snapshot(record).notice ?? '', /Skipped 1 file that could not be analyzed: bad\.csv/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all points each table at its own file below the storage folder', async () => {
+    const record = recorder();
+    const first = path.join(record.downloadDir, 'first.csv');
+    const second = path.join(record.downloadDir, 'second file.csv');
+    fs.writeFileSync(first, 'id\n1\n');
+    fs.writeFileSync(second, 'id\n2\n');
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([first, second]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({
+            type: 'setStorageUrl',
+            value: 'https://acct.blob.core.windows.net/c/folder/first.csv?sv=1&sig=secret',
+        });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /folder\/first\.csv/);
+        assert.match(sql, /folder\/second file\.csv/);
+        assert.ok(!sql.includes('sig='));
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export storage URLs are derived per file and fall back to placeholders when unsafe', () => {
+    const root = path.resolve('/data');
+    const at = (...parts: string[]) => ({ absolutePath: path.join(root, ...parts), allowedRoot: root });
+    const folder = { selectedPath: null, isFolder: false };
+    assert.equal(
+        exportStorageUrl('https://a.blob.core.windows.net/c/dir/', at('x y.csv'), folder),
+        'https://a.blob.core.windows.net/c/dir/x%20y.csv',
+    );
+    assert.equal(
+        exportStorageUrl('https://a.blob.core.windows.net/c/my%20dir/', at('sub', 'b#1.csv'), folder),
+        'https://a.blob.core.windows.net/c/my%20dir/sub/b%231.csv',
+        'existing encoded segments are kept verbatim and new segments are encoded once',
+    );
+    assert.equal(
+        exportStorageUrl('https://a.blob.core.windows.net/c/dir', at('b.csv'), { selectedPath: null, isFolder: true }),
+        'https://a.blob.core.windows.net/c/dir/b.csv',
+    );
+    assert.equal(exportStorageUrl('https://a.blob.core.windows.net/c/dir', at('b.csv'), folder), null);
+    assert.equal(exportStorageUrl('', at('b.csv'), folder), null);
+    // A bare account endpoint has no container, so a file must not become one.
+    assert.equal(exportStorageUrl('https://a.blob.core.windows.net/', at('b.csv'), folder), null);
+    assert.equal(
+        exportStorageUrl('abs://c@a.blob.core.windows.net/', at('b.csv'), folder),
+        'abs://c@a.blob.core.windows.net/b.csv',
+    );
+    // Bucket and container roots carry the container in the authority.
+    assert.equal(exportStorageUrl('s3://sales-data/', at('b.csv'), folder), 's3://sales-data/b.csv');
+    assert.equal(exportStorageUrl('azure://container/', at('b.csv'), folder), 'azure://container/b.csv');
+
+    // A file URL names the selected file: siblings are resolved from its
+    // directory, never by re-appending the root-relative folder.
+    const fileUrl = 'https://a.blob.core.windows.net/c/sales/2024.csv?sv=1&sig=secret';
+    const selected = { selectedPath: at('sales', '2024.csv').absolutePath, isFolder: false };
+    assert.equal(
+        exportStorageUrl(fileUrl, at('sales', '2024.csv'), selected),
+        'https://a.blob.core.windows.net/c/sales/2024.csv',
+    );
+    assert.equal(
+        exportStorageUrl(fileUrl, at('sales', '2025.csv'), selected),
+        'https://a.blob.core.windows.net/c/sales/2025.csv',
+    );
+    assert.equal(
+        exportStorageUrl(fileUrl, at('sales', 'eu', 'q1.csv'), selected),
+        'https://a.blob.core.windows.net/c/sales/eu/q1.csv',
+    );
+    assert.equal(exportStorageUrl(fileUrl, at('other', 'x.csv'), selected), null, 'escaping the folder falls back');
+    assert.equal(exportStorageUrl(fileUrl, at('sales', '2025.csv'), folder), null, 'no selected file to anchor to');
+
+    // A file URL naming some other file than the selected one anchors nothing.
+    const otherSelected = { selectedPath: at('sales', '2025.csv').absolutePath, isFolder: false };
+    assert.equal(exportStorageUrl(fileUrl, at('sales', '2024.csv'), otherSelected), null);
+    assert.equal(exportStorageUrl(fileUrl, at('sales', '2025.csv'), otherSelected), null);
+    const encodedSelected = { selectedPath: at('sales', 'a b.csv').absolutePath, isFolder: false };
+    assert.equal(
+        exportStorageUrl('https://a.blob.core.windows.net/c/sales/a%20b.csv', at('sales', 'c.csv'), encodedSelected),
+        'https://a.blob.core.windows.net/c/sales/c.csv',
+        'the URL file name is compared decoded',
+    );
+
+    // An explicit root replaces each file's own root for folder URLs.
+    const own = (...parts: string[]) => ({
+        absolutePath: path.join(root, ...parts),
+        allowedRoot: path.join(root, ...parts.slice(0, -1)),
+    });
+    assert.equal(
+        exportStorageUrl('https://a.blob.core.windows.net/c/dir/', own('north', 's.csv'), { ...folder, root }),
+        'https://a.blob.core.windows.net/c/dir/north/s.csv',
+    );
+});
+
+test('export all flags same-name prerequisites with different definitions instead of dropping them', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const comma = path.join(record.downloadDir, 'comma.csv');
+        const semi = path.join(record.downloadDir, 'semi.csv');
+        fs.writeFileSync(comma, 'id,value\n1,2\n');
+        fs.writeFileSync(semi, 'id;value\n1;2\n');
+        await ui.loadFiles([comma, semi]);
+        for (const file of snapshot(record).files) {
+            await ui.handle({ type: 'selectFile', fileId: file.id });
+            await ui.handle({ type: 'setFormatName', fileId: file.id, value: 'SharedFormat' });
+        }
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.equal((sql.match(/^\s*CREATE EXTERNAL FILE FORMAT \[SharedFormat\]/gm) ?? []).length, 1);
+        assert.match(sql, /^-- CONFLICT:.*SharedFormat/m);
+        assert.match(sql, /^-- CONFLICT:.*\r?\n(?:--.*\r?\n)*--\s+CREATE EXTERNAL FILE FORMAT \[SharedFormat\]/m, 'the conflicting definition is kept as a comment');
+        assert.match(snapshot(record).notice ?? '', /SharedFormat.*unique name/);
+        assert.doesNotMatch(sql, /^\s*CREATE[^\n]*\[(?:ext_)?semi\]/m, 'no statement of the conflicting file stays executable');
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all gives same-named files in different folders their own tables', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const north = path.join(record.downloadDir, 'north', 'sales.csv');
+        const south = path.join(record.downloadDir, 'south', 'sales.csv');
+        for (const file of [north, south]) {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, 'id,value\n1,2\n');
+        }
+        await ui.loadFiles([north, south]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /^\s*CREATE TABLE \[dbo\]\.\[north_sales\]/m);
+        assert.match(sql, /^\s*CREATE TABLE \[dbo\]\.\[south_sales\]/m);
+        assert.doesNotMatch(sql, /\[dbo\]\.\[sales\]/);
+        assert.match(snapshot(record).notice ?? '', /north_sales/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all skips a file whose explicit table name another file already uses', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const first = path.join(record.downloadDir, 'first.csv');
+        const second = path.join(record.downloadDir, 'second.csv');
+        fs.writeFileSync(first, 'id\n1\n');
+        fs.writeFileSync(second, 'id\n2\n');
+        await ui.loadFiles([first, second]);
+        for (const file of snapshot(record).files) {
+            await ui.handle({ type: 'selectFile', fileId: file.id });
+            await ui.handle({ type: 'setTableName', fileId: file.id, value: 'Same' });
+        }
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.equal((sql.match(/^\s*CREATE TABLE \[dbo\]\.\[Same\]/gm) ?? []).length, 1);
+        assert.match(sql, /^-- Skipped second\.csv: its table/m);
+        assert.match(snapshot(record).notice ?? '', /Skipped second\.csv.*unique table name/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+/** Holds the export's own (non-cooperative) reads until released. */
+test('export all keeps a vanished file explicit table name reserved after reopening', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const sales = path.join(record.downloadDir, 'sales.csv');
+        const legacy = path.join(record.downloadDir, 'legacy.csv');
+        fs.writeFileSync(sales, 'id\n1\n');
+        fs.writeFileSync(legacy, 'id\n2\n');
+        await ui.loadFiles([sales, legacy]);
+        const legacyId = snapshot(record).files[1]!.id;
+        await ui.handle({ type: 'selectFile', fileId: legacyId });
+        await ui.handle({ type: 'setTableName', fileId: legacyId, value: 'sales' });
+        await ui.loadFiles([sales, legacy]);
+        fs.rmSync(legacy);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /CREATE TABLE \[dbo\]\.\[sales_2\]/);
+        assert.doesNotMatch(sql, /CREATE TABLE \[dbo\]\.\[sales\]\s/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('a vanished file opened through a directory link keeps its saved explicit table name', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const real = path.join(record.downloadDir, 'real');
+        const link = path.join(record.downloadDir, 'link');
+        fs.mkdirSync(real);
+        fs.symlinkSync(real, link, 'junction');
+        const sales = path.join(link, 'sales.csv');
+        const legacy = path.join(link, 'legacy.csv');
+        fs.writeFileSync(sales, 'id\n1\n');
+        fs.writeFileSync(legacy, 'id\n2\n');
+        await ui.loadFiles([sales, legacy]);
+        const legacyId = snapshot(record).files[1]!.id;
+        await ui.handle({ type: 'selectFile', fileId: legacyId });
+        await ui.handle({ type: 'setTableName', fileId: legacyId, value: 'sales' });
+        await ui.loadFiles([sales, legacy]);
+        fs.rmSync(legacy);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'exportAllSql' });
+        assert.match(record.saved[0].content, /CREATE TABLE \[dbo\]\.\[sales_2\]/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+/** Holds the export's own (non-cooperative) reads until released. */
+class HeldExportService extends NativeAnalysisService {
+    readonly exporting = gate<void>();
+    readonly resume = gate<void>();
+    readonly exportRequests: AnalysisRequest[] = [];
+
+    override async analyze(request: AnalysisRequest) {
+        if (!request.cooperative) {
+            this.exportRequests.push(request);
+            this.exporting.release();
+            await this.resume.promise;
+        }
+        return super.analyze(request);
+    }
+}
+
+test('preview changes do not cancel a running export, and an explicit cancel says so', { timeout: 10_000 }, async () => {
+    const record = recorder();
+    const file = path.join(record.downloadDir, 'data.csv');
+    fs.writeFileSync(file, 'id\n' + '1\n'.repeat(20));
+    const service = new HeldExportService();
+    const ui = controller(record, { service });
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([file]);
+        const exporting = ui.handle({ type: 'exportAllSql' });
+        await service.exporting.promise;
+        await ui.handle({ type: 'setPreviewRows', rows: 5 });
+        assert.equal(service.exportRequests[0].token?.isCancellationRequested, false, 'a preview resize must not cancel the export');
+        assert.equal(snapshot(record).busy, true, 'the export is still shown as running');
+        assert.equal(snapshot(record).preview?.rows.length, 5);
+        await ui.handle({ type: 'cancel' });
+        assert.equal(service.exportRequests[0].token?.isCancellationRequested, true);
+        service.resume.release();
+        await exporting;
+        await settle();
+        assert.equal(record.saved.length, 0);
+        assert.equal(snapshot(record).notice, 'Export canceled.');
+        assert.equal(snapshot(record).busy, false);
+    } finally {
+        service.resume.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('a failed follow-up preview keeps the finished analysis and reports the problem', { timeout: 10_000 }, async () => {
+    const record = recorder();
+    const file = path.join(record.downloadDir, 'resize.csv');
+    fs.writeFileSync(file, 'id\n' + '1\n'.repeat(50));
+    class FailingPreviewService extends HeldRefinementService {
+        // The refinement's own preview succeeds; the deferred resize read fails.
+        failAfter: number | null = null;
+        override async previewAnalyzed(request: Parameters<NativeAnalysisService['previewAnalyzed']>[0]) {
+            if (this.failAfter !== null && this.failAfter-- <= 0) {
+                throw new Error('disk hiccup');
+            }
+            return super.previewAnalyzed(request);
+        }
+    }
+    const service = new FailingPreviewService(file);
+    const ui = controller(record, { service });
+    try {
+        const running = ui.loadFiles([file]);
+        await service.analyzing.promise;
+        await ui.handle({ type: 'setPreviewRows', rows: 5 });
+        service.failAfter = 1;
+        service.final.release();
+        await running;
+        const state = snapshot(record);
+        assert.notEqual(state.metadata?.analysis_stage, 'provisional', 'the full analysis is kept');
+        assert.equal(state.error, null);
+        assert.ok(state.preview, 'the earlier preview is kept');
+        assert.match(state.notice ?? '', /disk hiccup/);
+        assert.equal(state.busy, false);
+        assert.ok(state.statements, 'SQL is generated from the finished analysis');
+    } finally {
+        service.final.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all does not cancel the selected file analysis', { timeout: 10_000 }, async () => {
+    const record = recorder();
+    const held = path.join(record.downloadDir, 'held.csv');
+    fs.writeFileSync(held, 'id\n' + '1\n'.repeat(50));
+    const service = new HeldRefinementService(held);
+    const ui = controller(record, { service });
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const running = ui.loadFiles([held]);
+        await service.analyzing.promise;
+        const exporting = ui.handle({ type: 'exportAllSql' });
+        await settle();
+        assert.equal(service.requests[0].token?.isCancellationRequested, false);
+        service.final.release();
+        await Promise.all([running, exporting]);
+        assert.equal(record.saved.length, 1);
+        assert.notEqual(snapshot(record).metadata?.analysis_stage, 'provisional');
+        assert.equal(snapshot(record).busy, false);
+        assert.equal(snapshot(record).preview?.total_rows, 50);
+    } finally {
+        service.final.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('analysis finishing while the export save dialog is open leaves the panel idle', { timeout: 10_000 }, async () => {
+    const record = recorder();
+    const file = path.join(record.downloadDir, 'held.csv');
+    fs.writeFileSync(file, 'id\n' + '1\n'.repeat(20));
+    class HeldSelectionService extends NativeAnalysisService {
+        readonly holding = gate<void>();
+        readonly release = gate<void>();
+        override async analyze(request: AnalysisRequest) {
+            if (request.cooperative) {
+                this.holding.release();
+                await this.release.promise;
+            }
+            return super.analyze(request);
+        }
+    }
+    const service = new HeldSelectionService();
+    let running: Promise<void> | undefined;
+    Object.assign(record.host, {
+        saveTextFile: async (name: string, content: string) => {
+            service.release.release();
+            await running;
+            record.saved.push({ name, content });
+            return path.join(record.downloadDir, 'out.sql');
+        },
+    });
+    const ui = controller(record, { service });
+    try {
+        running = ui.loadFiles([file]);
+        await service.holding.promise;
+        await ui.handle({ type: 'exportAllSql' });
+        await settle();
+        assert.equal(record.saved.length, 1);
+        assert.equal(snapshot(record).busy, false);
+        assert.equal(snapshot(record).progress, null);
+    } finally {
+        service.release.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('an export superseded by a new source does not overwrite its notice with "Export canceled."', { timeout: 10_000 }, async () => {
+    const record = recorder();
+    const folder = path.join(record.downloadDir, 'folder');
+    fs.mkdirSync(folder);
+    const file = path.join(folder, 'data.csv');
+    fs.writeFileSync(file, 'id\n1\n');
+    const service = new HeldExportService();
+    const ui = controller(record, { service });
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([file]);
+        const exporting = ui.handle({ type: 'exportAllSql' });
+        await service.exporting.promise;
+        record.store.update({ notice: null });
+        await ui.loadDirectory(folder);
+        await settle();
+        assert.equal(service.exportRequests[0].token?.isCancellationRequested, true);
+        const notice = snapshot(record).notice;
+        service.resume.release();
+        await exporting;
+        await settle();
+        assert.equal(record.saved.length, 0);
+        assert.notEqual(snapshot(record).notice, 'Export canceled.');
+        assert.equal(snapshot(record).notice, notice);
+    } finally {
+        service.resume.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all resolves a folder URL from the common directory of files added from several folders', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const north = path.join(record.downloadDir, 'north', 'sales.csv');
+        const south = path.join(record.downloadDir, 'south', 'sales.csv');
+        for (const file of [north, south]) {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, 'id,value\n1,2\n');
+        }
+        await ui.loadFiles([north, south]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'setStorageUrl', value: 'https://acct.blob.core.windows.net/c/folder/' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /folder\/north\/sales\.csv/);
+        assert.match(sql, /folder\/south\/sales\.csv/);
+        assert.doesNotMatch(sql, /folder\/sales\.csv/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all keeps folder-relative paths when another file in the layout fails', async () => {
+    const record = recorder();
+    const north = path.join(record.downloadDir, 'north', 'sales.csv');
+    const south = path.join(record.downloadDir, 'south', 'sales.csv');
+    for (const file of [north, south]) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, 'id,value\n1,2\n');
+    }
+    class FailingService extends NativeAnalysisService {
+        override async analyze(request: AnalysisRequest) {
+            const metadata = await super.analyze(request);
+            return request.filePath === south && !request.cooperative
+                ? { ...metadata, error: 'corrupt' }
+                : metadata;
+        }
+    }
+    const ui = controller(record, { service: new FailingService() });
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([north, south]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'setStorageUrl', value: 'https://acct.blob.core.windows.net/c/folder/' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /folder\/north\/sales\.csv/);
+        assert.doesNotMatch(sql, /folder\/sales\.csv/);
+        assert.match(sql, /CREATE TABLE \[dbo\]\.\[north_sales\]/, 'a failed sibling keeps the name stable');
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all reports a vanished file as failed and keeps the survivor name in request order', async () => {
+    const record = recorder();
+    const csv = path.join(record.downloadDir, 'sales.csv');
+    const tsv = path.join(record.downloadDir, 'sales.tsv');
+    fs.writeFileSync(csv, 'id,value\n1,2\n');
+    fs.writeFileSync(tsv, 'id\tvalue\n1\t2\n');
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([csv, tsv]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        fs.rmSync(csv);
+        await ui.handle({ type: 'exportAllSql' });
+        assert.equal(snapshot(record).error, null);
+        const sql = record.saved[0].content;
+        assert.match(sql, /CREATE TABLE \[dbo\]\.\[sales_2\]/);
+        assert.doesNotMatch(sql, /CREATE TABLE \[dbo\]\.\[sales\]\s/);
+        assert.match(snapshot(record).notice ?? '', /sales\.csv/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('a platform change keeps public access for a retained Azure location and clears stale remote state', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'setStorageUrl', value: 'https://acct.blob.core.windows.net/public/data/' });
+        record.store.update({ authMethod: 'public' });
+        await ui.handle({ type: 'setPlatform', platform: 'azure_sql_db' });
+        assert.equal(snapshot(record).storageUrl, 'https://acct.blob.core.windows.net/public/data/');
+        assert.equal(snapshot(record).authMethod, 'public');
+
+        await ui.handle({ type: 'setStorageUrl', value: 's3://bucket/folder/' });
+        record.store.update({
+            azureFolderPreview: { label: 'folder', url: 's3://bucket/folder/', items: [], truncated: false },
+            remoteSchema: { status: 'format_required', formats: ['csv'], selectedFormat: null, message: 'm' },
+        });
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'setStorageUrl', value: 's3://bucket/folder/' });
+        record.store.update({
+            azureFolderPreview: { label: 'folder', url: 's3://bucket/folder/', items: [], truncated: false },
+            remoteSchema: { status: 'format_required', formats: ['csv'], selectedFormat: null, message: 'm' },
+        });
+        await ui.handle({ type: 'setPlatform', platform: 'azure_sql_db' });
+        assert.equal(snapshot(record).storageUrl, '');
+        assert.equal(snapshot(record).azureFolderPreview, null);
+        assert.equal(snapshot(record).remoteSchema, null);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('credential setup honours the same format override as the generated statements', async () => {
+    const record = recorder();
+    const ui = controller(record, {
+        setTimeoutImpl: (fn: () => void) => { fn(); return undefined; },
+        clearTimeoutImpl: () => undefined,
+    });
+    try {
+        const file = path.join(record.downloadDir, 'data.txt');
+        fs.writeFileSync(file, 'id,value\n1,2\n');
+        await ui.loadFiles([file]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2019' });
+        await settle();
+        const fileId = snapshot(record).selectedFileId;
+        const before = snapshot(record).statements?.credential_setup ?? '';
+        await ui.handle({ type: 'setParserOverride', fileId, key: 'format', value: 'parquet' });
+        await settle();
+        const after = snapshot(record).statements?.credential_setup ?? '';
+        assert.match(before, /PREREQUISITE SETUP \(SQL Server 2019\)/);
+        assert.match(after, /EXTERNAL DATA SOURCE SETUP \(PARQUET\)/);
     } finally {
         await ui.dispose();
         cleanup(record);

@@ -18,6 +18,7 @@ import { unzipSync } from 'fflate';
 import { throwIfCancelled, type CancellationToken } from '../cancellation';
 import { LimitExceededError, NativeAnalysisError } from '../errors';
 import {
+    MAX_COLUMNS,
     MAX_IN_MEMORY_BYTES,
     MAX_ZIP_ENTRY_BYTES,
     MAX_ZIP_RATIO,
@@ -194,6 +195,9 @@ interface SheetScan {
     width: number;
 }
 
+/** Excel's real column maximum (`XFD`); references past it are malformed. */
+const EXCEL_MAX_COLUMNS = 16384;
+
 /** Scan the worksheet XML, stopping once `maxRows` rows have been collected. */
 function scanSheet(
     xml: string,
@@ -219,10 +223,28 @@ function scanSheet(
             const content = cellMatch[2] ?? '';
             const refMatch = /r="([A-Za-z]+)\d+"/.exec(attributes);
             const columnIndex = refMatch ? columnIndexFromRef(refMatch[1]) : cells.length;
+            if (columnIndex >= EXCEL_MAX_COLUMNS) {
+                throw new NativeAnalysisError(
+                    'malformed_input',
+                    `Worksheet cell reference is beyond Excel's ${EXCEL_MAX_COLUMNS}-column limit`,
+                );
+            }
+            const value = readCell(attributes, content, sharedStrings, dateStyles, date1904);
+            // Bound before padding: a far-right cell would otherwise allocate
+            // thousands of nulls per row. Empty (e.g. styled-only) cells there
+            // are skipped; only real values beyond the limit are rejected.
+            if (columnIndex >= MAX_COLUMNS) {
+                if (value === null) {
+                    continue;
+                }
+                throw new LimitExceededError(
+                    `Worksheet has a cell beyond the ${MAX_COLUMNS}-column limit`,
+                );
+            }
             while (cells.length < columnIndex) {
                 cells.push(null);
             }
-            cells.push(readCell(attributes, content, sharedStrings, dateStyles, date1904));
+            cells.push(value);
         }
         // A completely empty row is preserved so row indices stay aligned.
         rows.push(cells);

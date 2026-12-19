@@ -127,19 +127,17 @@ type JsonObject = Record<string, unknown>;
 
 /** Return the schema identified by `current-schema-id`. */
 export function currentIcebergSchema(metadata: JsonObject): JsonObject {
-    const direct = metadata.schema;
-    if (direct !== null && typeof direct === 'object' && !Array.isArray(direct)) {
-        return direct as JsonObject;
-    }
     const schemas = Array.isArray(metadata.schemas)
         ? (metadata.schemas.filter(
             (entry) => entry !== null && typeof entry === 'object' && !Array.isArray(entry),
         ) as JsonObject[])
         : [];
     const currentSchemaId = metadata['current-schema-id'];
-    for (const schema of schemas) {
-        if (schema['schema-id'] === currentSchemaId) {
-            return schema;
+    if (currentSchemaId !== undefined) {
+        for (const schema of schemas) {
+            if (schema['schema-id'] === currentSchemaId) {
+                return schema;
+            }
         }
     }
     if (schemas.length > 0) {
@@ -149,30 +147,45 @@ export function currentIcebergSchema(metadata: JsonObject): JsonObject {
             return id > bestId ? schema : best;
         });
     }
+    // Deprecated v1 single-schema field, only used when `schemas` is absent.
+    const direct = metadata.schema;
+    if (direct !== null && typeof direct === 'object' && !Array.isArray(direct)) {
+        return direct as JsonObject;
+    }
     return {};
 }
 
 /** Return the fields of the default partition spec. */
 export function currentIcebergPartitionSpec(metadata: JsonObject): unknown[] {
-    const direct = metadata['partition-spec'];
-    if (Array.isArray(direct)) {
-        return direct;
-    }
-    if (direct !== null && typeof direct === 'object') {
-        const fields = (direct as JsonObject).fields;
-        return Array.isArray(fields) ? fields : [];
-    }
+    const fieldsOf = (spec: JsonObject): unknown[] =>
+        Array.isArray(spec.fields) ? spec.fields : [];
     const specs = Array.isArray(metadata['partition-specs'])
         ? ((metadata['partition-specs'] as unknown[]).filter(
             (entry) => entry !== null && typeof entry === 'object' && !Array.isArray(entry),
         ) as JsonObject[])
         : [];
     const defaultSpecId = metadata['default-spec-id'];
-    for (const spec of specs) {
-        if (spec['spec-id'] === defaultSpecId) {
-            const fields = spec.fields;
-            return Array.isArray(fields) ? fields : [];
+    if (defaultSpecId !== undefined) {
+        for (const spec of specs) {
+            if (spec['spec-id'] === defaultSpecId) {
+                return fieldsOf(spec);
+            }
         }
+    }
+    if (specs.length > 0) {
+        return fieldsOf(specs.reduce((best, spec) => {
+            const bestId = typeof best['spec-id'] === 'number' ? (best['spec-id'] as number) : -1;
+            const id = typeof spec['spec-id'] === 'number' ? (spec['spec-id'] as number) : -1;
+            return id > bestId ? spec : best;
+        }));
+    }
+    // Deprecated v1 single-spec field, only used when `partition-specs` is absent.
+    const direct = metadata['partition-spec'];
+    if (Array.isArray(direct)) {
+        return direct;
+    }
+    if (direct !== null && typeof direct === 'object') {
+        return fieldsOf(direct as JsonObject);
     }
     return [];
 }

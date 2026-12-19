@@ -16,6 +16,7 @@ import {
     validateFileSettings,
     validateImportProfile,
     validateImportProfiles,
+    validateParserOverrides,
     validatedSqlType,
 } from '../fileSettings';
 
@@ -178,6 +179,25 @@ test('SQL override types use real names and inclusive argument bounds', () => {
     ]) {
         assert.throws(() => validatedSqlType(value), SettingsValidationError, value);
     }
+});
+
+test('row-version types are rejected with a DATETIME2 suggestion', () => {
+    for (const value of ['TIMESTAMP', 'rowversion', ' Timestamp ']) {
+        assert.throws(() => validatedSqlType(value), (error: unknown) => {
+            assert.ok(error instanceof SettingsValidationError);
+            assert.match(error.message, /DATETIME2/);
+            return true;
+        }, value);
+    }
+});
+
+test('real control characters in parser overrides become SQL-safe forms', () => {
+    assert.equal(validateParserOverrides({ rowTerminator: '\n' }).rowTerminator, '0x0a');
+    assert.equal(validateParserOverrides({ rowTerminator: '\r' }).rowTerminator, '0x0d');
+    assert.equal(validateParserOverrides({ rowTerminator: '\r\n' }).rowTerminator, '0x0d0a');
+    assert.equal(validateParserOverrides({ rowTerminator: '\\r\\n' }).rowTerminator, '\\r\\n');
+    assert.equal(validateParserOverrides({ fieldDelimiter: '\t' }).fieldDelimiter, '\t');
+    assert.throws(() => validateParserOverrides({ quoteCharacter: '\t' }), SettingsValidationError);
 });
 
 test('profile count, column count, per-profile bytes and collection bytes are independently bounded', () => {

@@ -1221,7 +1221,7 @@ test('using an Azure file hands its canonical URL to existing Credential Setup',
         );
         assert.match(
             store.state.statements?.credential_setup ?? '',
-            /LOCATION = 'orders\/daily%20sales\.parquet'/,
+            /LOCATION = 'orders\/daily sales\.parquet'/,
         );
         assert.doesNotMatch(
             store.state.statements?.credential_setup ?? '',
@@ -1234,7 +1234,7 @@ test('using an Azure file hands its canonical URL to existing Credential Setup',
         );
         assert.match(
             store.state.statements?.credential_setup ?? '',
-            /BULK 'orders\/daily%20sales\.parquet'/,
+            /BULK 'orders\/daily sales\.parquet'/,
         );
 
         store.update({

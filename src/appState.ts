@@ -15,6 +15,7 @@
  */
 
 import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as path from 'path';
 
 import type {
@@ -59,6 +60,12 @@ export interface RegisteredFile {
 
 /** Default preview row count. Bounded again on every request. */
 export const DEFAULT_PREVIEW_ROWS = 25;
+
+function settingsIdentityOf(canonicalPath: string): string {
+    return crypto.createHash('sha256')
+        .update(process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath)
+        .digest('hex');
+}
 
 export interface AppStateOptions {
     readonly version: string;
@@ -185,6 +192,8 @@ export class AppStateStore {
     private snapshot: AppStateSnapshot;
     private readonly listeners = new Set<StateListener>();
     private readonly registry = new Map<string, RegisteredFile>();
+    /** Settings identities validated this session, keyed by listed path. */
+    private readonly knownIdentities = new Map<string, string>();
     private readonly fileSettings = new FileSettingsHistory();
     private workspaceFolders: readonly string[];
 
@@ -337,15 +346,39 @@ export class AppStateStore {
             return undefined;
         }
         const canonical = path.normalize(reference.realPath);
-        const settingsIdentity = crypto.createHash('sha256')
-            .update(process.platform === 'win32' ? canonical.toLowerCase() : canonical)
-            .digest('hex');
+        const settingsIdentity = settingsIdentityOf(canonical);
+        this.knownIdentities.set(path.normalize(current.absolutePath), settingsIdentity);
         if (current.settingsIdentity === settingsIdentity) {
             return current;
         }
         const identified = { ...current, settingsIdentity };
         this.registry.set(fileId, identified);
         return identified;
+    }
+
+    /**
+     * A read-only handle for a file that can no longer be validated (for
+     * example, deleted since listing). Its settings identity comes from the
+     * listed path, so saved settings such as an explicit table name still
+     * apply when reporting it; it is never registered or written through.
+     */
+    async unresolvedFile(fileId: string): Promise<RegisteredFile | undefined> {
+        const file = this.lookup(fileId);
+        if (!file) {
+            return undefined;
+        }
+        if (file.settingsIdentity) {
+            return file;
+        }
+        const known = this.knownIdentities.get(path.normalize(file.absolutePath));
+        if (known) {
+            return { ...file, settingsIdentity: known };
+        }
+        // Resolve the surviving parent so links match identifyFile's real path.
+        const parent = await fs.promises.realpath(path.dirname(file.absolutePath))
+            .catch(() => path.dirname(file.absolutePath));
+        const canonical = path.normalize(path.join(parent, path.basename(file.absolutePath)));
+        return { ...file, settingsIdentity: settingsIdentityOf(canonical) };
     }
 
     settingsFor(file: RegisteredFile, fallback: FileSettings = DEFAULT_FILE_SETTINGS): FileSettings {
@@ -476,6 +509,9 @@ export function quickAnalyzePatch(
                 dataSource: state.dataSource,
                 credentialName: state.credentialName,
                 formatName: state.formatName,
+                metadata: metadata
+                    ? { ...metadata, parser_overrides: { ...state.parserOverrides } }
+                    : null,
                 authMethod: state.authMethod,
                 platform: state.platform,
                 selectedStatement: selected,

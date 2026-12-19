@@ -401,7 +401,11 @@ export function effectiveStorageUrl(
     ) {
         return String(storageUrl);
     }
-    const file = fileName || '<file>';
+    // A real name is encoded per segment so `#`, `?` and `%` survive the URL
+    // round trip; a `<file>`-style placeholder is kept readable.
+    const file = !fileName || /^<[^<>]*>$/.test(fileName)
+        ? fileName || '<file>'
+        : fileName.split(/[\\/]/).map(encodeURIComponent).join('/');
     switch (dataSourceType) {
         case 'azure_blob':
             return `abs://<container>@<storage_account>.blob.core.windows.net/${file}`;

@@ -32,7 +32,7 @@ No workflow or command bumps the extension version automatically.
 into a new extensions directory, downloads pinned VS Code **1.139.1** using
 `@vscode/test-electron`, and drives its real window/webview with `playwright-core`.
 CI downloads the Ubuntu package job's artifact, rather than building another
-extension, on **windows-2022** and **macos-14**. Missing executables, missing
+extension, on **windows-2022** and **macos-latest**. Missing executables, missing
 selectors, timeouts, unexpected authentication, and assertions fail the job.
 
 To use an existing application binary without touching its normal profile:

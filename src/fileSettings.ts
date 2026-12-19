@@ -132,6 +132,12 @@ export function settingName(
     return value.trim();
 }
 
+const REAL_LINE_ENDINGS: Readonly<Record<string, string>> = Object.freeze({
+    '\n': '0x0a',
+    '\r': '0x0d',
+    '\r\n': '0x0d0a',
+});
+
 export function validateParserOverrides(value: unknown): Readonly<ParserOverrides> {
     const source = record(value, PARSER_OVERRIDE_KEYS, []);
     const parsed: ParserOverrides = {};
@@ -161,6 +167,11 @@ export function validateParserOverrides(value: unknown): Readonly<ParserOverride
         ) {
             return invalid('A field delimiter or quote character must be one printable character or a tab.');
         }
+        if (key === 'quoteCharacter' && delimiter === '\t') {
+            // FIELDQUOTE takes one literal character, and generated SQL cannot
+            // carry a raw TAB inside a string literal.
+            return invalid('A quote character must be one printable character.');
+        }
         parsed[key] = delimiter;
     }
     if (hasOwn(source, 'rowTerminator')) {
@@ -175,7 +186,9 @@ export function validateParserOverrides(value: unknown): Readonly<ParserOverride
         ) {
             return invalid('Use a short row terminator, a line ending, or a hexadecimal byte sequence.');
         }
-        parsed.rowTerminator = terminator;
+        // Generated SQL literals cannot carry raw line breaks, so real control
+        // characters become the hexadecimal form BULK INSERT reads exactly.
+        parsed.rowTerminator = REAL_LINE_ENDINGS[terminator] ?? terminator;
     }
     if (hasOwn(source, 'codepage')) {
         const codepage = source.codepage;
@@ -206,8 +219,11 @@ export function validateParserOverrides(value: unknown): Readonly<ParserOverride
 const SIMPLE_SQL_TYPES = new Set([
     'BIGINT', 'INT', 'INTEGER', 'SMALLINT', 'TINYINT', 'BIT', 'MONEY', 'SMALLMONEY',
     'REAL', 'DATE', 'DATETIME', 'SMALLDATETIME', 'UNIQUEIDENTIFIER', 'XML',
-    'SQL_VARIANT', 'TEXT', 'NTEXT', 'IMAGE', 'TIMESTAMP', 'ROWVERSION',
+    'SQL_VARIANT', 'TEXT', 'NTEXT', 'IMAGE',
 ]);
+
+/** Server-generated types whose columns reject explicit inserted values. */
+const ROW_VERSION_TYPES = new Set(['TIMESTAMP', 'ROWVERSION']);
 
 /** Validate real type names and their argument ranges, not merely SQL-shaped text. */
 export function validatedSqlType(value: unknown): string {
@@ -220,6 +236,11 @@ export function validatedSqlType(value: unknown): string {
         return invalid(message);
     }
     const [, type, first, second] = match;
+    if (ROW_VERSION_TYPES.has(type)) {
+        return invalid(
+            `${type} is a server-generated row version in SQL Server and cannot be loaded with file values; use DATETIME2 for date and time data.`,
+        );
+    }
     const candidate = first === undefined ? type : `${type}(${first}${second === undefined ? '' : `,${second}`})`;
     const number = Number(first);
     if (SIMPLE_SQL_TYPES.has(type) && first === undefined) {

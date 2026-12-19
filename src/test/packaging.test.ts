@@ -46,8 +46,15 @@ const manifest = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'ut
     dependencies: Record<string, string>;
     devDependencies: Record<string, string>;
     activationEvents: string[];
+    capabilities?: { untrustedWorkspaces?: { supported?: boolean | string } };
     contributes: Record<string, unknown>;
 };
+
+test('the extension stays enabled in Restricted Mode (untrusted workspaces)', () => {
+    // It only parses files the user explicitly selects and never executes
+    // workspace content, so VS Code must not disable it for untrusted folders.
+    assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, true);
+});
 
 function readBundle(): string {
     assert.ok(

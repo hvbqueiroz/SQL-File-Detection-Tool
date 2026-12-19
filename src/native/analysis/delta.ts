@@ -160,21 +160,64 @@ async function replayLog(
             if (action.metaData && typeof action.metaData === 'object') {
                 state.metaData = action.metaData as Record<string, unknown>;
             } else if (action.add && typeof action.add === 'object') {
-                const add = action.add as { path?: unknown; stats?: unknown; };
-                const key = String(add.path ?? '');
-                const records = readNumRecords(add.stats);
+                const add = action.add as { path?: unknown; stats?: unknown; deletionVector?: unknown; };
+                const key = logicalFileKey(add.path, add.deletionVector);
+                const records = liveRecords(readNumRecords(add.stats), add.deletionVector);
                 if (records === null) {
                     state.statsComplete = false;
                 } else {
                     state.rowCounts.set(key, records);
                 }
             } else if (action.remove && typeof action.remove === 'object') {
-                const remove = action.remove as { path?: unknown; };
-                state.rowCounts.delete(String(remove.path ?? ''));
+                const remove = action.remove as { path?: unknown; deletionVector?: unknown; };
+                state.rowCounts.delete(logicalFileKey(remove.path, remove.deletionVector));
             }
         }
     }
     return state;
+}
+
+/**
+ * A data file's logical identity per the Delta protocol: its path plus the
+ * deletion vector's unique id, so a DV update's `remove` (old DV) and `add`
+ * (new DV) of the same physical file never cancel each other out.
+ */
+function logicalFileKey(filePath: unknown, deletionVector: unknown): string {
+    const base = String(filePath ?? '');
+    if (deletionVector === null || typeof deletionVector !== 'object') {
+        return JSON.stringify([base]);
+    }
+    const dv = deletionVector as { storageType?: unknown; pathOrInlineDv?: unknown; offset?: unknown; };
+    return JSON.stringify([
+        base,
+        String(dv.storageType ?? ''),
+        String(dv.pathOrInlineDv ?? ''),
+        dv.offset === undefined || dv.offset === null ? '' : String(dv.offset),
+    ]);
+}
+
+/**
+ * Rows still live in a data file: `numRecords` counts the physical rows, so a
+ * deletion vector's cardinality is subtracted. An unreadable vector makes the
+ * count unknown rather than overstated.
+ */
+function liveRecords(records: number | null, deletionVector: unknown): number | null {
+    if (records === null || deletionVector === undefined || deletionVector === null) {
+        return records;
+    }
+    if (typeof deletionVector !== 'object') {
+        return null;
+    }
+    const cardinality = (deletionVector as { cardinality?: unknown; }).cardinality;
+    if (
+        typeof cardinality !== 'number' ||
+        !Number.isSafeInteger(cardinality) ||
+        cardinality < 0 ||
+        cardinality > records
+    ) {
+        return null;
+    }
+    return records - cardinality;
 }
 
 function readNumRecords(stats: unknown): number | null {

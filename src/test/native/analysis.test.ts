@@ -11,10 +11,15 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as zlib from 'zlib';
 import { after, before, describe, it } from 'node:test';
 
+import type { SchemaTree } from 'hyparquet' with { 'resolution-mode': 'import' };
+
+import { buildCompressors, parquetTypeName } from '../../native/analysis/parquet';
+import { currentIcebergPartitionSpec, currentIcebergSchema } from '../../native/analysis/iceberg';
 import { SimpleCancellationTokenSource } from '../../native/cancellation';
-import { CancellationError } from '../../native/errors';
+import { CancellationError, LimitExceededError } from '../../native/errors';
 import {
     analyzeFileMetadata,
     clearMetadataCache,
@@ -23,6 +28,12 @@ import {
 } from '../../native/detector';
 import { generateBulkInsert, generateCreateTable } from '../../native/sql/generator';
 import { generateOpenjsonColumns } from '../../native/sql/generatorHelpers';
+import {
+    assignExportTableNames,
+    commonDirectory,
+    createPrerequisiteLedger,
+    deduplicateExportPrerequisites,
+} from '../../native/sql/multiFileExport';
 import { clampPreviewRows, getPreviewData } from '../../native/preview';
 import { resolveWithinRoot } from '../../native/paths';
 import { NativeAnalysisService } from '../../native/service';
@@ -33,6 +44,7 @@ import {
 } from '../../native/encoding';
 import {
     JSON_SCHEMA_MAX_COLUMNS,
+    MAX_IN_MEMORY_BYTES,
     PREVIEW_DEFAULT_ROWS,
     PREVIEW_MAX_ROWS,
 } from '../../native/limits';
@@ -262,6 +274,185 @@ describe('malformed, truncated and hostile input', () => {
         await write('mixed.ndjson', '{"a":1}\nnot json\n{"a":3}\n');
         const metadata = await analyzeTemp('mixed.ndjson');
         assert.strictEqual(metadata.file_type, 'json');
+        assert.strictEqual(metadata.json_invalid_lines, 1);
+        assert.strictEqual(metadata.row_count, 2);
+    });
+
+    it('omits the invalid-line count from clean NDJSON', async () => {
+        await write('clean.ndjson', '{"a":1}\n{"a":3}\n');
+        const metadata = await analyzeTemp('clean.ndjson');
+        assert.strictEqual('json_invalid_lines' in metadata, false);
+        assert.strictEqual('json_blank_lines' in metadata, false);
+    });
+
+    it('records blank and whitespace-only NDJSON lines for the SQL guard', async () => {
+        await write('blank.ndjson', '{"a":1}\r\n\r\n\t\r\n{"a":3}\r\n');
+        const metadata = await analyzeTemp('blank.ndjson');
+        assert.strictEqual(metadata.row_count, 2);
+        assert.strictEqual(metadata.json_blank_lines, 2);
+        assert.strictEqual('json_invalid_lines' in metadata, false);
+    });
+
+    it('keeps literal missing-value tokens from forcing a numeric or BIT type', async () => {
+        await write(
+            'na-tokens.csv',
+            'qty,flag,blank,label\n100,true,1,x\nNA,NULL,,y\n200,false,3,z\n',
+        );
+        const metadata = await analyzeTemp('na-tokens.csv');
+        const schema = Object.fromEntries(metadata.schema ?? []);
+        // SQL Server reads `NA`/`NULL` literally, so INT/BIT would fail to load.
+        assert.strictEqual(schema.qty, 'object');
+        assert.strictEqual(schema.flag, 'object');
+        // A genuinely empty field is a safe NULL and keeps the numeric type.
+        assert.strictEqual(schema.blank, 'int32');
+        assert.ok((metadata.observed_max_string_lengths?.flag ?? 0) >= 5);
+    });
+
+    it('rejects a worksheet cell reference far beyond the column limit', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { zipSync, strToU8 } = require('fflate') as {
+            zipSync(files: Record<string, Uint8Array>): Uint8Array;
+            strToU8(text: string): Uint8Array;
+        };
+        const sheet =
+            '<worksheet><sheetData>' +
+            '<row r="1"><c r="ZZZZZZ1" t="inlineStr"><is><t>x</t></is></c></row>' +
+            '</sheetData></worksheet>';
+        await write(
+            'wide.xlsx',
+            Buffer.from(zipSync({
+                'xl/workbook.xml': strToU8(
+                    '<workbook><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+                ),
+                'xl/_rels/workbook.xml.rels': strToU8(
+                    '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+                ),
+                'xl/worksheets/sheet1.xml': strToU8(sheet),
+            })),
+        );
+        const started = Date.now();
+        const metadata = await analyzeTemp('wide.xlsx');
+        assert.ok(Date.now() - started < 2000, 'a huge column reference must not pad cells');
+        assert.match(metadata.error ?? '', /column limit/);
+    });
+
+    it('skips empty styled cells beyond the column limit but rejects real values there', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { zipSync, strToU8 } = require('fflate') as {
+            zipSync(files: Record<string, Uint8Array>): Uint8Array;
+            strToU8(text: string): Uint8Array;
+        };
+        const writeSheet = async (name: string, rows: string): Promise<void> => {
+            await write(name, Buffer.from(zipSync({
+                'xl/workbook.xml': strToU8(
+                    '<workbook><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+                ),
+                'xl/_rels/workbook.xml.rels': strToU8(
+                    '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+                ),
+                'xl/worksheets/sheet1.xml': strToU8(`<worksheet><sheetData>${rows}</sheetData></worksheet>`),
+            })));
+        };
+        const cell = (ref: string, text: string): string =>
+            `<c r="${ref}" t="inlineStr"><is><t>${text}</t></is></c>`;
+
+        await writeSheet(
+            'styled.xlsx',
+            `<row r="1">${cell('A1', 'a')}${cell('B1', 'b')}<c r="XFD1" s="3"/></row>` +
+            `<row r="2">${cell('A2', 'x')}${cell('B2', 'y')}<c r="XFD2" s="3"/></row>`,
+        );
+        const styled = await analyzeTemp('styled.xlsx');
+        assert.strictEqual(styled.error, undefined);
+        assert.strictEqual(styled.column_count, 2);
+
+        // Column 5000 (`GJH`) is past the 4096-column analysis limit.
+        await writeSheet('value-past-limit.xlsx', `<row r="1">${cell('A1', 'a')}${cell('GJH1', 'z')}</row>`);
+        assert.match((await analyzeTemp('value-past-limit.xlsx')).error ?? '', /column limit/);
+    });
+
+    it('subtracts Delta deletion-vector cardinality from the row count', async () => {
+        const schemaString = JSON.stringify({
+            type: 'struct',
+            fields: [{ name: 'id', type: 'long', nullable: true, metadata: {} }],
+        });
+        const writeTable = async (name: string, deletionVector: unknown): Promise<void> => {
+            const logDir = path.join(root, name, '_delta_log');
+            await fs.promises.mkdir(logDir, { recursive: true });
+            const actions = [
+                { metaData: { id: 'x', format: { provider: 'parquet' }, schemaString, partitionColumns: [] } },
+                { add: { path: 'a.parquet', stats: JSON.stringify({ numRecords: 10 }), deletionVector } },
+                { add: { path: 'b.parquet', stats: JSON.stringify({ numRecords: 5 }) } },
+            ];
+            await fs.promises.writeFile(
+                path.join(logDir, '00000000000000000000.json'),
+                actions.map((action) => JSON.stringify(action)).join('\n') + '\n',
+            );
+        };
+        await writeTable('dv_delta', { storageType: 'u', pathOrInlineDv: 'x', sizeInBytes: 1, cardinality: 3 });
+        assert.strictEqual((await analyzeTemp('dv_delta')).row_count, 12);
+        await writeTable('dv_unknown_delta', { storageType: 'u', pathOrInlineDv: 'x' });
+        assert.strictEqual((await analyzeTemp('dv_unknown_delta')).row_count, null);
+    });
+
+    it('does not let a deletion-vector update remove the new file state in either order', async () => {
+        const schemaString = JSON.stringify({
+            type: 'struct',
+            fields: [{ name: 'id', type: 'long', nullable: true, metadata: {} }],
+        });
+        const stats = JSON.stringify({ numRecords: 100 });
+        const oldDv = { storageType: 'u', pathOrInlineDv: 'old', offset: 1, sizeInBytes: 1, cardinality: 5 };
+        const newDv = { storageType: 'u', pathOrInlineDv: 'new', offset: 1, sizeInBytes: 1, cardinality: 10 };
+        const add = { add: { path: 'a.parquet', stats, deletionVector: newDv } };
+        const remove = { remove: { path: 'a.parquet', deletionVector: oldDv } };
+        for (const [name, update] of [['dv_add_first', [add, remove]], ['dv_remove_first', [remove, add]]] as const) {
+            const logDir = path.join(root, name, '_delta_log');
+            await fs.promises.mkdir(logDir, { recursive: true });
+            const lines = (actions: unknown[]): string => actions.map((a) => JSON.stringify(a)).join('\n') + '\n';
+            await fs.promises.writeFile(path.join(logDir, '00000000000000000000.json'), lines([
+                { metaData: { id: 'x', format: { provider: 'parquet' }, schemaString, partitionColumns: [] } },
+                { add: { path: 'a.parquet', stats, deletionVector: oldDv } },
+            ]));
+            await fs.promises.writeFile(path.join(logDir, '00000000000000000001.json'), lines([...update]));
+            assert.strictEqual((await analyzeTemp(name)).row_count, 90, name);
+        }
+    });
+
+    it('prefers the current Iceberg schema over the deprecated v1 schema field', () => {
+        const field = (name: string): unknown => ({ id: 1, name, required: false, type: 'long' });
+        const metadata = {
+            schema: { 'schema-id': 0, type: 'struct', fields: [field('stale')] },
+            schemas: [
+                { 'schema-id': 0, type: 'struct', fields: [field('stale')] },
+                { 'schema-id': 1, type: 'struct', fields: [field('current')] },
+            ],
+            'current-schema-id': 1,
+        };
+        assert.strictEqual(currentIcebergSchema(metadata)['schema-id'], 1);
+        const { 'current-schema-id': _unused, ...withoutCurrent } = metadata;
+        void _unused;
+        assert.strictEqual(currentIcebergSchema(withoutCurrent)['schema-id'], 1);
+        assert.strictEqual(currentIcebergSchema({ schema: metadata.schema })['schema-id'], 0);
+    });
+
+    it('prefers the default Iceberg partition spec over the deprecated v1 field', () => {
+        const spec = (name: string): unknown => ({ name, transform: 'identity', 'source-id': 1, 'field-id': 1000 });
+        const metadata = {
+            'partition-spec': [spec('stale')],
+            'partition-specs': [
+                { 'spec-id': 0, fields: [spec('stale')] },
+                { 'spec-id': 2, fields: [spec('newest')] },
+                { 'spec-id': 1, fields: [spec('current')] },
+            ],
+            'default-spec-id': 1,
+        };
+        assert.deepStrictEqual(currentIcebergPartitionSpec(metadata), [spec('current')]);
+        const { 'default-spec-id': _unused, ...withoutDefault } = metadata;
+        void _unused;
+        assert.deepStrictEqual(currentIcebergPartitionSpec(withoutDefault), [spec('newest')]);
+        assert.deepStrictEqual(
+            currentIcebergPartitionSpec({ 'partition-spec': metadata['partition-spec'] }),
+            [spec('stale')],
+        );
     });
 
     it('infers exact CSV numerics without rounding boundary values', async () => {
@@ -781,7 +972,167 @@ describe('service facade', () => {
         );
         assert.ok(/\[sales_scalars\]/i.test(script));
     });
+
+    it('gives colliding derived table names their own tables and skips colliding explicit names', async () => {
+        const service = new NativeAnalysisService(REPO_ROOT);
+        const csv = await analyze('data sample/csv/sales_scalars.csv');
+        const tsv = await analyze('data sample/csv/sales_scalars.tsv');
+        const derived = service.generateMultiFileScript({
+            entries: [{ metadata: csv }, { metadata: tsv }],
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(derived, /CREATE TABLE \[dbo\]\.\[sales_scalars\]/);
+        assert.match(derived, /CREATE TABLE \[dbo\]\.\[sales_scalars_2\]/);
+
+        const explicit = service.generateMultiFileScript({
+            entries: [
+                { metadata: csv, tableName: 'Same' },
+                { metadata: tsv, tableName: 'same', label: 'second.tsv' },
+            ],
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.equal((explicit.match(/CREATE TABLE \[dbo\]\.\[Same\]/gi) ?? []).length, 1);
+        assert.match(explicit, /-- Skipped second\.tsv: its table name is already used/);
+    });
+
+    it('keeps subfolders apart, skips failed analyses and refuses bare endpoints', async () => {
+        const service = new NativeAnalysisService(REPO_ROOT);
+        const csv = await analyze('data sample/csv/sales_scalars.csv');
+        const at = (folder: string): typeof csv => ({
+            ...csv,
+            file_path: path.join(REPO_ROOT, 'exports', folder, 'sales_scalars.csv'),
+        });
+        const broken: typeof csv = {
+            ...at('west'),
+            file_name: 'broken.parquet',
+            file_type: 'parquet',
+            error: 'Corrupt footer',
+        };
+        const script = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: at('south') }, { metadata: broken }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/data/',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(script, /FROM 'data\/north\/sales_scalars\.csv'/);
+        assert.match(script, /FROM 'data\/south\/sales_scalars\.csv'/);
+        assert.match(script, /CREATE TABLE \[dbo\]\.\[north_sales_scalars\]/);
+        assert.match(script, /CREATE TABLE \[dbo\]\.\[south_sales_scalars\]/);
+        assert.match(script, /-- Skipped broken\.parquet: Corrupt footer/);
+        assert.doesNotMatch(script, /\[broken\]/);
+
+        const bare = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: at('south') }],
+            storageUrl: 'https://acct.blob.core.windows.net/',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.doesNotMatch(bare, /sales_scalars\.csv@acct/);
+        assert.doesNotMatch(bare, /CONFLICT/);
+
+        // A failed file still counts toward the layout: the good file keeps
+        // its subfolder and never inherits a URL naming the failed one.
+        const failedSouth: typeof csv = { ...at('south'), error: 'failed' };
+        const layout = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: failedSouth }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/data/',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(layout, /FROM 'data\/north\/sales_scalars\.csv'/);
+        assert.match(layout, /CREATE TABLE \[dbo\]\.\[north_sales_scalars\]/, 'a failed sibling keeps the name stable');
+
+        // Same stem in one folder: the survivor keeps its suffixed name.
+        const tsv = await analyze('data sample/csv/sales_scalars.tsv');
+        const failedCsv: typeof csv = { ...csv, error: 'failed' };
+        const sameStem = service.generateMultiFileScript({
+            entries: [{ metadata: failedCsv }, { metadata: tsv }],
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(sameStem, /CREATE TABLE \[dbo\]\.\[sales_scalars_2\]/);
+        assert.doesNotMatch(sameStem, /CREATE TABLE \[dbo\]\.\[sales_scalars\]\s/);
+        const named = service.generateMultiFileScript({
+            entries: [{ metadata: at('north') }, { metadata: failedSouth }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/data/south/sales_scalars.csv',
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.doesNotMatch(named, /FROM 'data\/south\/sales_scalars\.csv'/);
+    });
+
+    it('points each external table at its own file below a shared folder URL', async () => {
+        const service = new NativeAnalysisService(REPO_ROOT);
+        const csv = await analyze('data sample/csv/sales_scalars.csv');
+        const pipe = await analyze('data sample/csv/sales_scalars_pipe.csv');
+        const delta = await service.analyze({ filePath: fixturePath('data sample/tables/events_delta') });
+        const script = service.generateMultiFileScript({
+            entries: [{ metadata: csv }, { metadata: pipe }, { metadata: delta }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/in%20box/',
+            targetPlatform: 'sql_server_2022',
+        });
+        const locations = [...script.matchAll(/^\s*LOCATION = '([^']*)'/gm)].map((match) => match[1]);
+        assert.ok(locations.includes('in box/csv/sales_scalars.csv'), locations.join(' | '));
+        assert.ok(locations.includes('in box/csv/sales_scalars_pipe.csv'), locations.join(' | '));
+        assert.ok(!locations.includes('in box'), 'no table reads the whole folder');
+        assert.ok(
+            locations.some((location) => /^in box\/tables\/events_delta\/?$/.test(location ?? '')),
+            `the Delta table keeps a folder location: ${locations.join(' | ')}`,
+        );
+    });
 });
+
+describe('multi-file export helpers', () => {
+    it('has no common directory across Windows drives or UNC shares', () => {
+        if (process.platform !== 'win32') {
+            return;
+        }
+        assert.equal(commonDirectory(['C:\\north', 'D:\\south']), null);
+        assert.equal(commonDirectory(['\\\\a\\one\\x', '\\\\a\\two\\y']), null);
+        assert.equal(commonDirectory(['C:\\data\\north', 'C:\\data\\south']), 'C:\\data');
+    });
+
+    it('reserves the Fabric staging table name of every file', () => {
+        const assignments = assignExportTableNames([
+            { schemaName: 'dbo', derivedName: 'sales' },
+            { schemaName: 'dbo', derivedName: 'stg_sales' },
+        ]);
+        assert.equal(assignments[0]!.tableName, 'sales');
+        assert.notEqual(assignments[1]!.tableName?.toLowerCase(), 'stg_sales');
+    });
+
+    it('reserves the truncated external table name of long explicit names', () => {
+        const long = 'x'.repeat(124);
+        const assignments = assignExportTableNames([
+            { schemaName: 'dbo', derivedName: 'a', explicitName: `${long}A` },
+            { schemaName: 'dbo', derivedName: 'b', explicitName: `${long}B` },
+        ]);
+        assert.equal(assignments[0]!.tableName, `${long}A`);
+        assert.equal(assignments[1]!.tableName, null);
+        assert.equal(assignments[1]!.conflictWith, 0);
+    });
+
+    it('treats whitespace inside literals and bracketed names as part of the definition', () => {
+        const format = (terminator: string, name = '[F]'): string =>
+            `CREATE EXTERNAL FILE FORMAT ${name}\nWITH (FORMAT_OPTIONS (FIELD_TERMINATOR = '${terminator}'))`;
+        const ledger = createPrerequisiteLedger();
+        deduplicateExportPrerequisites(format(' '), ledger, 'first');
+        const nbsp = deduplicateExportPrerequisites(format('\u00a0'), ledger, 'second');
+        assert.deepEqual(nbsp.conflicts, ['[F]']);
+        const doubled = deduplicateExportPrerequisites(format('a  b'), createPrerequisiteLedgerWith(format('a b')), 'x');
+        assert.equal(doubled.conflicts.length, 1);
+
+        const same = createPrerequisiteLedgerWith(format(' '));
+        const reformatted = deduplicateExportPrerequisites(
+            `-- comment\nCREATE   EXTERNAL FILE FORMAT [F] /* note */\n  WITH (FORMAT_OPTIONS (FIELD_TERMINATOR = ' '))`,
+            same,
+            'y',
+        );
+        assert.deepEqual(reformatted.conflicts, [], 'layout and comments outside literals still compare equal');
+        assert.match(reformatted.script, /Skipped: the shared prerequisite/);
+    });
+});
+
+function createPrerequisiteLedgerWith(script: string) {
+    const ledger = createPrerequisiteLedger();
+    deduplicateExportPrerequisites(script, ledger);
+    return ledger;
+}
 
 describe('UTF-16 without a byte order mark', () => {
     const body = 'id,name,city\r\n1,Alice,Paris\r\n2,Bob,Tokyo\r\n';
@@ -826,5 +1177,37 @@ describe('UTF-16 without a byte order mark', () => {
         const binary = Buffer.from(Array.from({ length: 256 }, (_, i) => [0, 0, 1, 2][i % 4]));
         assert.notStrictEqual(detectEncodingFromBuffer(binary).encoding, 'utf-16-le');
         assert.notStrictEqual(detectEncodingFromBuffer(binary).encoding, 'utf-16-be');
+    });
+});
+describe('Parquet decoding bounds and legacy types', () => {
+    it('caps every zlib codec at the page header size', () => {
+        const compressors = buildCompressors();
+        const bomb = new Uint8Array(zlib.gzipSync(Buffer.alloc(8 * 1024 * 1024)));
+        assert.throws(() => compressors.GZIP(bomb, 1024), LimitExceededError);
+        const exact = new Uint8Array(zlib.gzipSync(Buffer.from('hello')));
+        assert.strictEqual(Buffer.from(compressors.GZIP(exact, 5)).toString(), 'hello');
+        const brotli = new Uint8Array(zlib.brotliCompressSync(Buffer.alloc(1024 * 1024)));
+        assert.throws(() => compressors.BROTLI(brotli, 16), LimitExceededError);
+    });
+
+    it('refuses a page header size beyond the in-memory limit before allocating', () => {
+        let called = false;
+        const compressors = buildCompressors(() => { called = true; });
+        assert.throws(() => compressors.SNAPPY(new Uint8Array(1), MAX_IN_MEMORY_BYTES + 1), LimitExceededError);
+        assert.throws(() => compressors.GZIP(new Uint8Array(1), MAX_IN_MEMORY_BYTES + 1), LimitExceededError);
+        assert.strictEqual(called, false);
+    });
+
+    it('maps legacy converted TIME and TIMESTAMP types to their real units', () => {
+        const leaf = (element: Record<string, unknown>): SchemaTree =>
+            ({ element: { name: 'c', ...element }, children: [], count: 1, path: ['c'] }) as unknown as SchemaTree;
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT64', converted_type: 'TIME_MICROS' })), 'time64[us]');
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT32', converted_type: 'TIME_MILLIS' })), 'time32[ms]');
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT64', converted_type: 'TIMESTAMP_MICROS' })), 'timestamp[us]');
+        assert.strictEqual(parquetTypeName(leaf({ type: 'INT64', converted_type: 'TIMESTAMP_MILLIS' })), 'timestamp[ms]');
+        assert.strictEqual(
+            parquetTypeName(leaf({ type: 'INT64', logical_type: { type: 'TIME', isAdjustedToUTC: false, unit: 'NANOS' } })),
+            'time64[ns]',
+        );
     });
 });

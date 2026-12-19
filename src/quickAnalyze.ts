@@ -11,6 +11,7 @@ import {
     documentationLink,
     type DocumentationLink,
 } from './documentation';
+import { defaultExternalFormatName } from './native/sql/generatorHelpers';
 
 export const PROVENANCE = [
     'Detected',
@@ -232,13 +233,22 @@ export interface SourceInputs {
     readonly dataSource: string;
     readonly credentialName: string;
     readonly formatName: string;
+    /**
+     * The analyzed file (with any parser overrides applied), so the default
+     * format name matches the one the generated script creates.
+     */
+    readonly metadata?: FileMetadata | null;
     readonly authMethod: string;
     readonly platform: TargetPlatform;
     readonly selectedStatement: StatementKind;
 }
 
 export function sourceReadiness(inputs: SourceInputs): SourceReadiness {
-    const formatName = inputs.formatName || `ff_${inputs.fileType}_format`;
+    const formatName = inputs.formatName || (
+        inputs.metadata
+            ? defaultExternalFormatName(inputs.metadata)
+            : `ff_${inputs.fileType}_format`
+    );
     if (inputs.sourceKind === 'local' || !inputs.storageUrl) {
         const direct = inputs.platform.startsWith('sql_server_');
         return {

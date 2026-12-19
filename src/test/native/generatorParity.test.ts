@@ -37,6 +37,19 @@ const DIVERGENT_FIXTURES: ReadonlySet<string> = new Set([
 
 const baseline = loadBaseline();
 
+/**
+ * Intentional, narrow divergence: Python names every CSV-family format
+ * `ff_csv_format`, so a TSV and a CSV in one script collide on one name and
+ * the second definition is lost. The native generator suffixes non-default
+ * delimited layouts (`ff_csv_<hash>_format`, see `defaultExternalFormatName`),
+ * and likewise non-default compressed columnar layouts (`ff_parquet_<hash>_format`);
+ * that suffix alone is folded back before comparing. The suffix behaviour is
+ * asserted in `generatorMatrix.test.ts`.
+ */
+function normaliseIntentionalDivergence(sql: string): string {
+    return sql.replace(/\bff_([a-z]+)_[0-9a-f]{8}_format\b/g, 'ff_$1_format');
+}
+
 async function portableMetadata(relative: string): Promise<GeneratorMetadata> {
     const reference = await resolveWithinRoot(fixturePath(relative), REPO_ROOT);
     const metadata: FileMetadata = await analyzeFileMetadata(reference);
@@ -123,7 +136,9 @@ describe('generator parity with Python', () => {
 
                     for (const name of expectedNames) {
                         const actual = statementInvariants(
-                            statements[name as keyof typeof statements],
+                            normaliseIntentionalDivergence(
+                                statements[name as keyof typeof statements],
+                            ),
                         );
                         if (!parityEqual(actual, expected[name])) {
                             failures.push(
