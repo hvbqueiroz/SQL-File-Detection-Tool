@@ -2771,6 +2771,27 @@ test('export storage URLs are derived per file and fall back to placeholders whe
     );
     assert.equal(exportStorageUrl(fileUrl, at('other', 'x.csv'), selected), null, 'escaping the folder falls back');
     assert.equal(exportStorageUrl(fileUrl, at('sales', '2025.csv'), folder), null, 'no selected file to anchor to');
+
+    // A file URL naming some other file than the selected one anchors nothing.
+    const otherSelected = { selectedPath: at('sales', '2025.csv').absolutePath, isFolder: false };
+    assert.equal(exportStorageUrl(fileUrl, at('sales', '2024.csv'), otherSelected), null);
+    assert.equal(exportStorageUrl(fileUrl, at('sales', '2025.csv'), otherSelected), null);
+    const encodedSelected = { selectedPath: at('sales', 'a b.csv').absolutePath, isFolder: false };
+    assert.equal(
+        exportStorageUrl('https://a.blob.core.windows.net/c/sales/a%20b.csv', at('sales', 'c.csv'), encodedSelected),
+        'https://a.blob.core.windows.net/c/sales/c.csv',
+        'the URL file name is compared decoded',
+    );
+
+    // An explicit root replaces each file's own root for folder URLs.
+    const own = (...parts: string[]) => ({
+        absolutePath: path.join(root, ...parts),
+        allowedRoot: path.join(root, ...parts.slice(0, -1)),
+    });
+    assert.equal(
+        exportStorageUrl('https://a.blob.core.windows.net/c/dir/', own('north', 's.csv'), { ...folder, root }),
+        'https://a.blob.core.windows.net/c/dir/north/s.csv',
+    );
 });
 
 test('export all flags same-name prerequisites with different definitions instead of dropping them', async () => {
@@ -2956,6 +2977,103 @@ test('export all does not cancel the selected file analysis', { timeout: 10_000 
         assert.equal(snapshot(record).preview?.total_rows, 50);
     } finally {
         service.final.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('analysis finishing while the export save dialog is open leaves the panel idle', { timeout: 10_000 }, async () => {
+    const record = recorder();
+    const file = path.join(record.downloadDir, 'held.csv');
+    fs.writeFileSync(file, 'id\n' + '1\n'.repeat(20));
+    class HeldSelectionService extends NativeAnalysisService {
+        readonly holding = gate<void>();
+        readonly release = gate<void>();
+        override async analyze(request: AnalysisRequest) {
+            if (request.cooperative) {
+                this.holding.release();
+                await this.release.promise;
+            }
+            return super.analyze(request);
+        }
+    }
+    const service = new HeldSelectionService();
+    let running: Promise<void> | undefined;
+    Object.assign(record.host, {
+        saveTextFile: async (name: string, content: string) => {
+            service.release.release();
+            await running;
+            record.saved.push({ name, content });
+            return path.join(record.downloadDir, 'out.sql');
+        },
+    });
+    const ui = controller(record, { service });
+    try {
+        running = ui.loadFiles([file]);
+        await service.holding.promise;
+        await ui.handle({ type: 'exportAllSql' });
+        await settle();
+        assert.equal(record.saved.length, 1);
+        assert.equal(snapshot(record).busy, false);
+        assert.equal(snapshot(record).progress, null);
+    } finally {
+        service.release.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('an export superseded by a new source does not overwrite its notice with "Export canceled."', { timeout: 10_000 }, async () => {
+    const record = recorder();
+    const folder = path.join(record.downloadDir, 'folder');
+    fs.mkdirSync(folder);
+    const file = path.join(folder, 'data.csv');
+    fs.writeFileSync(file, 'id\n1\n');
+    const service = new HeldExportService();
+    const ui = controller(record, { service });
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([file]);
+        const exporting = ui.handle({ type: 'exportAllSql' });
+        await service.exporting.promise;
+        record.store.update({ notice: null });
+        await ui.loadDirectory(folder);
+        await settle();
+        assert.equal(service.exportRequests[0].token?.isCancellationRequested, true);
+        const notice = snapshot(record).notice;
+        service.resume.release();
+        await exporting;
+        await settle();
+        assert.equal(record.saved.length, 0);
+        assert.notEqual(snapshot(record).notice, 'Export canceled.');
+        assert.equal(snapshot(record).notice, notice);
+    } finally {
+        service.resume.release();
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('export all resolves a folder URL from the common directory of files added from several folders', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        const north = path.join(record.downloadDir, 'north', 'sales.csv');
+        const south = path.join(record.downloadDir, 'south', 'sales.csv');
+        for (const file of [north, south]) {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, 'id,value\n1,2\n');
+        }
+        await ui.loadFiles([north, south]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'setStorageUrl', value: 'https://acct.blob.core.windows.net/c/folder/' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /folder\/north\/sales\.csv/);
+        assert.match(sql, /folder\/south\/sales\.csv/);
+        assert.doesNotMatch(sql, /folder\/sales\.csv/);
+    } finally {
         await ui.dispose();
         cleanup(record);
     }

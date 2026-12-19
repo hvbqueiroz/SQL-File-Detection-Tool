@@ -28,6 +28,11 @@ import {
 } from '../../native/detector';
 import { generateBulkInsert, generateCreateTable } from '../../native/sql/generator';
 import { generateOpenjsonColumns } from '../../native/sql/generatorHelpers';
+import {
+    assignExportTableNames,
+    createPrerequisiteLedger,
+    deduplicateExportPrerequisites,
+} from '../../native/sql/multiFileExport';
 import { clampPreviewRows, getPreviewData } from '../../native/preview';
 import { resolveWithinRoot } from '../../native/paths';
 import { NativeAnalysisService } from '../../native/service';
@@ -958,7 +963,66 @@ describe('service facade', () => {
         assert.equal((explicit.match(/CREATE TABLE \[dbo\]\.\[Same\]/gi) ?? []).length, 1);
         assert.match(explicit, /-- Skipped second\.tsv: its table name is already used/);
     });
+
+    it('points each external table at its own file below a shared folder URL', async () => {
+        const service = new NativeAnalysisService(REPO_ROOT);
+        const csv = await analyze('data sample/csv/sales_scalars.csv');
+        const pipe = await analyze('data sample/csv/sales_scalars_pipe.csv');
+        const delta = await service.analyze({ filePath: fixturePath('data sample/tables/events_delta') });
+        const script = service.generateMultiFileScript({
+            entries: [{ metadata: csv }, { metadata: pipe }, { metadata: delta }],
+            storageUrl: 'https://acct.blob.core.windows.net/c/in%20box/',
+            targetPlatform: 'sql_server_2022',
+        });
+        const locations = [...script.matchAll(/^\s*LOCATION = '([^']*)'/gm)].map((match) => match[1]);
+        assert.ok(locations.includes('in box/sales_scalars.csv'), locations.join(' | '));
+        assert.ok(locations.includes('in box/sales_scalars_pipe.csv'), locations.join(' | '));
+        assert.ok(!locations.includes('in box'), 'no table reads the whole folder');
+        assert.ok(
+            locations.some((location) => /^in box\/events_delta\/?$/.test(location ?? '')),
+            `the Delta table keeps a folder location: ${locations.join(' | ')}`,
+        );
+    });
 });
+
+describe('multi-file export helpers', () => {
+    it('reserves the truncated external table name of long explicit names', () => {
+        const long = 'x'.repeat(124);
+        const assignments = assignExportTableNames([
+            { schemaName: 'dbo', derivedName: 'a', explicitName: `${long}A` },
+            { schemaName: 'dbo', derivedName: 'b', explicitName: `${long}B` },
+        ]);
+        assert.equal(assignments[0]!.tableName, `${long}A`);
+        assert.equal(assignments[1]!.tableName, null);
+        assert.equal(assignments[1]!.conflictWith, 0);
+    });
+
+    it('treats whitespace inside literals and bracketed names as part of the definition', () => {
+        const format = (terminator: string, name = '[F]'): string =>
+            `CREATE EXTERNAL FILE FORMAT ${name}\nWITH (FORMAT_OPTIONS (FIELD_TERMINATOR = '${terminator}'))`;
+        const ledger = createPrerequisiteLedger();
+        deduplicateExportPrerequisites(format(' '), ledger, 'first');
+        const nbsp = deduplicateExportPrerequisites(format('\u00a0'), ledger, 'second');
+        assert.deepEqual(nbsp.conflicts, ['[F]']);
+        const doubled = deduplicateExportPrerequisites(format('a  b'), createPrerequisiteLedgerWith(format('a b')), 'x');
+        assert.equal(doubled.conflicts.length, 1);
+
+        const same = createPrerequisiteLedgerWith(format(' '));
+        const reformatted = deduplicateExportPrerequisites(
+            `-- comment\nCREATE   EXTERNAL FILE FORMAT [F] /* note */\n  WITH (FORMAT_OPTIONS (FIELD_TERMINATOR = ' '))`,
+            same,
+            'y',
+        );
+        assert.deepEqual(reformatted.conflicts, [], 'layout and comments outside literals still compare equal');
+        assert.match(reformatted.script, /Skipped: the shared prerequisite/);
+    });
+});
+
+function createPrerequisiteLedgerWith(script: string) {
+    const ledger = createPrerequisiteLedger();
+    deduplicateExportPrerequisites(script, ledger);
+    return ledger;
+}
 
 describe('UTF-16 without a byte order mark', () => {
     const body = 'id,name,city\r\n1,Alice,Paris\r\n2,Bob,Tokyo\r\n';

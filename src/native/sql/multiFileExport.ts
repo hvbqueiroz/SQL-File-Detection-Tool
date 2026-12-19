@@ -13,7 +13,7 @@
  *     so every statement of the later file would run against the wrong one.
  */
 
-import { cleanIdentifier, splitGoBatches, sqlComment } from './escaping';
+import { affixedIdentifier, cleanIdentifier, splitGoBatches, sqlComment } from './escaping';
 import { deduplicateSharedPrerequisites } from './generator';
 
 /** SQL Server's `sysname` limit. */
@@ -64,9 +64,13 @@ export function assignExportTableNames(
     requests: readonly ExportTableRequest[],
 ): ExportTableAssignment[] {
     const owners = new Map<string, number>();
+    // Reserve the identifiers the generator actually emits: the external
+    // table name is truncated to `sysname`, so two long names differing only
+    // at the end would otherwise share one `ext_` table.
     const keysFor = (schema: string, name: string): string[] => {
         const scope = schema.toUpperCase();
-        return [name, `${EXTERNAL_TABLE_PREFIX}${name}`].map((value) => `${scope}|${value.toUpperCase()}`);
+        return [name, affixedIdentifier(name, EXTERNAL_TABLE_PREFIX, '')]
+            .map((value) => `${scope}|${value.toUpperCase()}`);
     };
     const ownerOf = (schema: string, name: string): number | undefined =>
         keysFor(schema, name).map((key) => owners.get(key)).find((owner) => owner !== undefined);
@@ -149,14 +153,69 @@ export interface PrerequisiteDedupResult {
     readonly conflicts: readonly string[];
 }
 
-/** Executable text of a batch, so comment-only differences are not conflicts. */
+/**
+ * Executable text of a batch, so comment-only or layout-only differences are
+ * not conflicts. Comments are dropped and whitespace runs collapsed only
+ * outside `'...'` literals and `[...]`/`"..."` identifiers, whose content
+ * (for example a `' '` versus a non-breaking-space terminator) is significant.
+ */
 function executableSql(batch: string): string {
-    return batch
-        .split(/\r\n|\r|\n/)
-        .map((line) => line.trim())
-        .filter((line) => line !== '' && !line.startsWith('--'))
-        .join(' ')
-        .replace(/\s+/g, ' ');
+    let result = '';
+    let pendingSpace = false;
+    const emit = (text: string): void => {
+        if (pendingSpace && result !== '') {
+            result += ' ';
+        }
+        pendingSpace = false;
+        result += text;
+    };
+    let index = 0;
+    while (index < batch.length) {
+        const character = batch[index]!;
+        if (character === "'" || character === '[' || character === '"') {
+            const close = character === '[' ? ']' : character;
+            let end = index + 1;
+            while (end < batch.length) {
+                if (batch[end] === close) {
+                    if (batch[end + 1] === close) {
+                        end += 2;
+                        continue;
+                    }
+                    break;
+                }
+                end += 1;
+            }
+            emit(batch.slice(index, end + 1));
+            index = end + 1;
+        } else if (character === '-' && batch[index + 1] === '-') {
+            while (index < batch.length && batch[index] !== '\n' && batch[index] !== '\r') {
+                index += 1;
+            }
+            pendingSpace = true;
+        } else if (character === '/' && batch[index + 1] === '*') {
+            let depth = 1;
+            index += 2;
+            while (index < batch.length && depth > 0) {
+                if (batch[index] === '/' && batch[index + 1] === '*') {
+                    depth += 1;
+                    index += 2;
+                } else if (batch[index] === '*' && batch[index + 1] === '/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            pendingSpace = true;
+        } else if (/\s/.test(character)) {
+            pendingSpace = true;
+            index += 1;
+        } else {
+            emit(character);
+            index += 1;
+        }
+    }
+    return result;
 }
 
 const SHARED_OBJECT_DISPLAY_NAME =

@@ -239,10 +239,11 @@ function commonDirectory(directories: readonly string[]): string {
  * Resolve the storage URL one file in a multi-file export should use.
  *
  * A folder URL (trailing slash, or a selected Azure folder) gets the file's
- * path relative to the export root appended. A URL naming one data file names
- * the *selected* file, so the selected file keeps it and every other file gets
- * its path relative to the selected file's directory. Anything else (an
- * ambiguous URL, no selected file, or a relative path that escapes) returns
+ * path relative to the export root appended. A URL naming one data file must
+ * name the *selected* file (by decoded file name), so the selected file keeps
+ * it and every other file gets its path relative to the selected file's
+ * directory. Anything else (an ambiguous URL, a file URL naming another file,
+ * no selected file, or a relative path that escapes) returns
  * `null`, which keeps the generator's safe placeholders instead of pointing
  * every table at the same blob.
  *
@@ -253,11 +254,17 @@ function commonDirectory(directories: readonly string[]): string {
 export function exportStorageUrl(
     storageUrl: string,
     file: { readonly absolutePath: string; readonly allowedRoot: string },
-    options: { readonly selectedPath: string | null; readonly isFolder: boolean },
+    options: {
+        readonly selectedPath: string | null;
+        readonly isFolder: boolean;
+        /** Directory folder-relative paths are taken from; defaults to the file's root. */
+        readonly root?: string;
+    },
 ): string | null {
     if (!storageUrl) {
         return null;
     }
+    const root = options.root ?? file.allowedRoot;
     const suffixStart = [storageUrl.indexOf('?'), storageUrl.indexOf('#')]
         .filter((index) => index >= 0)
         .reduce((lowest, index) => Math.min(lowest, index), storageUrl.length);
@@ -272,9 +279,24 @@ export function exportStorageUrl(
     let relative: string;
     if (urlPath.endsWith('/')) {
         base = head;
-        relative = path.relative(file.allowedRoot, file.absolutePath);
+        relative = path.relative(root, file.absolutePath);
     } else if (urlPath !== '' && isDataFileName(last)) {
         if (!options.selectedPath) {
+            return null;
+        }
+        // The URL can only anchor the export if it names the selected file;
+        // otherwise every file would be resolved against the wrong blob.
+        let named: string;
+        try {
+            named = decodeURIComponent(last);
+        } catch {
+            return null;
+        }
+        const selectedName = path.basename(options.selectedPath);
+        const sameName = process.platform === 'win32'
+            ? named.toLowerCase() === selectedName.toLowerCase()
+            : named === selectedName;
+        if (!sameName) {
             return null;
         }
         if (path.resolve(options.selectedPath) === path.resolve(file.absolutePath)) {
@@ -284,7 +306,7 @@ export function exportStorageUrl(
         relative = path.relative(path.dirname(options.selectedPath), file.absolutePath);
     } else if (options.isFolder) {
         base = `${head}/`;
-        relative = path.relative(file.allowedRoot, file.absolutePath);
+        relative = path.relative(root, file.absolutePath);
     } else {
         return null;
     }
@@ -2077,6 +2099,9 @@ export class UiController {
         this.cancelExport();
         const token = new SimpleCancellationTokenSource();
         this.exportTokenSource = token;
+        // Storage URLs are anchored to the file selected when export began,
+        // not whatever is selected after the reads below.
+        const selectedPath = this.store.selected?.absolutePath ?? null;
         const isCurrent = (): boolean =>
             !this.disposed && !token.token.isCancellationRequested;
         const reportProgress = (progress: string): void => {
@@ -2129,9 +2154,16 @@ export class UiController {
                 });
                 return;
             }
-            const script = this.buildExportScript(entries, failed, state);
+            const script = this.buildExportScript(entries, failed, state, selectedPath);
             if (!isCurrent()) {
                 return;
+            }
+            // The export's own work is done; the save dialog below must not
+            // keep it registered, or analysis settling meanwhile would show
+            // the stale export progress as busy with nothing to clear it.
+            if (this.exportTokenSource === token) {
+                this.exportTokenSource = undefined;
+                this.exportProgress = null;
             }
             this.store.update({
                 ...settledProgress(),
@@ -2149,12 +2181,11 @@ export class UiController {
             this.host.log(`Export failed: ${message}`);
             this.store.update({ ...settledProgress(), error: message });
         } finally {
+            // An explicit cancel reports itself; a superseding export or
+            // source change sets its own notice, which must not be clobbered.
             if (this.exportTokenSource === token) {
                 this.exportTokenSource = undefined;
                 this.exportProgress = null;
-            }
-            if (token.token.isCancellationRequested && !this.disposed) {
-                this.store.update({ notice: 'Export canceled.' });
             }
         }
     }
@@ -2171,9 +2202,17 @@ export class UiController {
         entries: ReadonlyArray<{ metadata: FileMetadata; file: RegisteredFile }>,
         failed: ReadonlyArray<{ label: string; error: string }>,
         state: AppStateSnapshot,
+        selectedPath: string | null,
     ): { sql: string; notices: string[] } {
-        const selectedPath = this.store.selected?.absolutePath ?? null;
         const common = commonDirectory(entries.map(({ file }) => path.dirname(file.absolutePath)));
+        // Files added one by one each have their own directory as root, so
+        // folder-relative URLs must then be taken from their common directory
+        // or north/sales.csv and south/sales.csv would share one blob.
+        const roots = new Set(entries.map(({ file }) => {
+            const resolved = path.resolve(file.allowedRoot);
+            return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+        }));
+        const urlRoot = roots.size > 1 ? common : undefined;
         const plans = entries.map(({ metadata, file }) => {
             const matched = this.matchingSettings(this.store.settingsFor(file), metadata);
             const stored = matched.settings.tableName;
@@ -2232,6 +2271,7 @@ export class UiController {
                 storageUrl: exportStorageUrl(state.storageUrl, plan.file, {
                     selectedPath,
                     isFolder: state.azureFolderPreview !== null,
+                    root: urlRoot,
                 }),
                 dataSourceType: state.dataSourceType,
             }), ledger, label);

@@ -119,8 +119,8 @@ export interface ExportEntry {
     /**
      * This file's own storage URL (percent-encoded). When omitted, the
      * request's `storageUrl` is used only if it can address this file: a
-     * folder URL (ending in `/`, which the generator completes with the file
-     * name) or a single-entry export. Otherwise placeholders are generated
+     * folder URL (ending in `/`, completed here with the file's encoded name,
+     * or a sub-folder for a Delta/Iceberg table) or a single-entry export. Otherwise placeholders are generated
      * rather than pointing every table at the same blob.
      */
     readonly storageUrl?: string | null;
@@ -409,9 +409,40 @@ export class NativeAnalysisService {
             derivedName: resolveTableName(entry.metadata, null),
             explicitName: entry.tableName || null,
         })));
-        const sharedUrl = request.storageUrl ?? null;
-        const sharedUrlAddressesEachFile = sharedUrl !== null
-            && (request.entries.length === 1 || /\/$/.test(sharedUrl.split(/[?#]/, 1)[0] ?? ''));
+        const sharedUrl = request.storageUrl || null;
+        const sharedHead = sharedUrl?.split(/[?#]/, 1)[0] ?? '';
+        const sharedSuffix = sharedUrl?.slice(sharedHead.length) ?? '';
+        const sharedIsFolder = sharedHead.endsWith('/');
+        // A shared folder URL is completed with each file's own encoded name,
+        // so external tables (whose LOCATION is the URL itself) never read the
+        // whole folder. Delta and Iceberg tables are directories: they get a
+        // folder below it, except a lone table whose URL already names it.
+        const storageUrlFor = (entry: ExportEntry): string | null => {
+            if (entry.storageUrl !== undefined) {
+                return entry.storageUrl;
+            }
+            if (sharedUrl === null) {
+                return null;
+            }
+            if (!sharedIsFolder) {
+                return request.entries.length === 1 ? sharedUrl : null;
+            }
+            const fileType = String(entry.metadata.file_type ?? '').toLowerCase();
+            const directoryTable = fileType === 'delta' || fileType === 'iceberg';
+            if (directoryTable && request.entries.length === 1) {
+                return sharedUrl;
+            }
+            const name = (typeof entry.metadata.file_name === 'string' && entry.metadata.file_name)
+                || (entry.metadata.file_path ? path.basename(String(entry.metadata.file_path)) : '')
+                || entry.label
+                || '';
+            const segments = name.split(/[\\/]+/).filter((segment) => segment !== '' && segment !== '.');
+            if (segments.length === 0 || segments.includes('..')) {
+                return null;
+            }
+            const relative = segments.map(encodeURIComponent).join('/');
+            return `${sharedHead}${relative}${directoryTable ? '/' : ''}${sharedSuffix}`;
+        };
         const ledger = createPrerequisiteLedger();
         const chunks: string[] = [];
         request.entries.forEach((entry, index) => {
@@ -433,9 +464,7 @@ export class NativeAnalysisService {
                 credentialName: request.credentialName ?? null,
                 authMethod: request.authMethod ?? null,
                 targetPlatform: request.targetPlatform ?? DEFAULT_TARGET_PLATFORM,
-                storageUrl: entry.storageUrl !== undefined
-                    ? entry.storageUrl
-                    : sharedUrlAddressesEachFile ? sharedUrl : null,
+                storageUrl: storageUrlFor(entry),
                 dataSourceType: request.dataSourceType ?? null,
             });
             chunks.push(markProvisionalSql(
