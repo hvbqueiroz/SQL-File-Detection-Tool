@@ -51,7 +51,9 @@ import {
     type GeneratedStatements,
     type NativeAnalysisService,
     type PreviewResult,
+    sqlComment,
     sqlSourceFileType,
+    splitGoBatches,
     type StatementKind,
 } from '../native';
 import {
@@ -199,6 +201,126 @@ export function recommendedSqlTypes(
         [column, externalTableRecommendedSqlType(metadata, column, detectedType)]));
 }
 
+function isDataFileName(encodedName: string): boolean {
+    let name: string;
+    try {
+        name = decodeURIComponent(encodedName);
+    } catch {
+        return false;
+    }
+    const fileType = sqlSourceFileType(name);
+    return fileType !== undefined && fileType !== 'unknown';
+}
+
+/**
+ * Resolve the storage URL one file in a multi-file export should use.
+ *
+ * A folder URL (trailing slash, or a selected Azure folder) gets the file's
+ * root-relative path appended; a URL naming one data file is replaced by that
+ * file's sibling. Anything else is ambiguous, so `null` keeps the generator's
+ * safe placeholders instead of pointing every table at the same blob.
+ */
+export function exportStorageUrl(
+    storageUrl: string,
+    relativePath: string,
+    isFolder: boolean,
+): string | null {
+    if (!storageUrl) {
+        return null;
+    }
+    const segments = relativePath.split(/[\\/]/);
+    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+        return null;
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(storageUrl);
+    } catch {
+        return null;
+    }
+    const current = parsed.pathname.split('/');
+    const last = current[current.length - 1] ?? '';
+    let folder: string[];
+    if (last === '' || isDataFileName(last)) {
+        folder = current.slice(0, -1);
+    } else if (isFolder) {
+        folder = current;
+    } else {
+        return null;
+    }
+    parsed.search = '';
+    parsed.hash = '';
+    parsed.pathname = [...(folder.length > 0 ? folder : ['']), ...segments.map(encodeURIComponent)]
+        .join('/');
+    return parsed.toString();
+}
+
+/** Executable text of a batch, so comment-only differences are not conflicts. */
+function executableSql(batch: string): string {
+    return batch
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line !== '' && !line.startsWith('--'))
+        .join(' ')
+        .replace(/\s+/g, ' ');
+}
+
+const SHARED_OBJECT_DISPLAY_NAME =
+    /^\s*CREATE\s+(?:DATABASE\s+SCOPED\s+CREDENTIAL|EXTERNAL\s+DATA\s+SOURCE|EXTERNAL\s+FILE\s+FORMAT)\s+(\[(?:[^\]]|\]\])*\]|\S+)/gim;
+
+/** Shared prerequisite definitions already emitted by one multi-file export. */
+export interface PrerequisiteLedger {
+    readonly definitions: Map<string, string>;
+    readonly conflicts: Set<string>;
+}
+
+/**
+ * Drop shared prerequisite batches only when an identical definition was
+ * already emitted. A same-named object with a different definition (for
+ * example a comma and a tab file format sharing one name) is kept visible as
+ * a commented-out conflict and recorded in *ledger* rather than silently lost.
+ */
+export function deduplicateExportPrerequisites(
+    script: string,
+    ledger: PrerequisiteLedger,
+): string {
+    const kept: string[] = [];
+    for (const batch of splitGoBatches(script)) {
+        const keys = new Set<string>();
+        // Run against an empty set purely to collect the batch's object keys.
+        deduplicateSharedPrerequisites(batch, keys);
+        if (keys.size === 0) {
+            kept.push(batch);
+            continue;
+        }
+        const definition = executableSql(batch);
+        const prior = [...keys].map((key) => ledger.definitions.get(key));
+        if (prior.every((existing) => existing === definition)) {
+            kept.push(
+                '-- Skipped: the shared prerequisite object(s) in this batch\n' +
+                    '-- are already created earlier in this export.',
+            );
+            continue;
+        }
+        if (prior.some((existing) => existing !== undefined && existing !== definition)) {
+            const names = [...batch.matchAll(SHARED_OBJECT_DISPLAY_NAME)]
+                .map((match) => match[1] ?? '')
+                .filter(Boolean);
+            names.forEach((name) => ledger.conflicts.add(name));
+            kept.push([
+                `-- CONFLICT: ${sqlComment(names.join(', ') || 'a shared object')} was already created`,
+                '-- earlier in this export with a different definition. This definition',
+                '-- is commented out; give it a unique name and export again.',
+                ...batch.split(/\r\n|\r|\n/).map((line) => `-- ${line}`),
+            ].join('\n'));
+            continue;
+        }
+        keys.forEach((key) => ledger.definitions.set(key, definition));
+        kept.push(batch);
+    }
+    return kept.join('\nGO\n');
+}
+
 export class UiController {
     private readonly service: NativeAnalysisService;
     private readonly azure: AzureBrowser | undefined;
@@ -206,6 +328,9 @@ export class UiController {
     private readonly profileQueue = createSerialQueue();
     private profiles: readonly ImportProfile[] = [];
     private tokenSource: SimpleCancellationTokenSource | undefined;
+    /** Export work runs alongside, never instead of, the selected file's analysis. */
+    private exportTokenSource: SimpleCancellationTokenSource | undefined;
+    private activeAnalysis: { readonly fileId: string; readonly generation: number; readonly label: string } | undefined;
     private generation = 0;
     private regenerateHandle: unknown;
     /** The untouched metadata, i.e. the copy that still has a real path. */
@@ -300,22 +425,32 @@ export class UiController {
                     this.store.state.dataSourceType,
                     platform,
                 );
-                const authMethod = normalizeGuidedAuthMethod(
-                    this.store.state.authMethod,
-                    platform,
-                    dataSourceType,
-                );
                 const storageUrl =
                     inferred && normalizeDataSourceType(inferred, platform) !== inferred
                         ? ''
                         : this.store.state.storageUrl;
+                const clearedStorage = storageUrl !== this.store.state.storageUrl;
+                // Anonymous access belongs to the retained Azure location, not
+                // to the platform, so it survives a platform change with it.
+                const keepPublic =
+                    this.store.state.authMethod === 'public'
+                    && storageUrl !== ''
+                    && (dataSourceType === 'azure_blob' || dataSourceType === 'azure_data_lake');
+                const authMethod = keepPublic
+                    ? 'public'
+                    : normalizeGuidedAuthMethod(
+                        this.store.state.authMethod,
+                        platform,
+                        dataSourceType,
+                    );
                 this.store.update({
                     platform,
                     dataSourceType,
                     authMethod,
                     storageUrl,
+                    ...(clearedStorage ? { azureFolderPreview: null, remoteSchema: null } : {}),
                     notice:
-                        storageUrl !== this.store.state.storageUrl
+                        clearedStorage
                             ? 'The storage URL was cleared because the selected SQL platform does not support that source.'
                             : this.store.state.notice,
                 });
@@ -825,6 +960,9 @@ export class UiController {
         this.generation += 1;
         this.tokenSource?.cancel();
         this.tokenSource = undefined;
+        this.exportTokenSource?.cancel();
+        this.exportTokenSource = undefined;
+        this.activeAnalysis = undefined;
         this.azure?.cancel();
         if (this.store.state.busy) {
             this.store.update({ busy: false, progress: null });
@@ -1406,6 +1544,9 @@ export class UiController {
             this.isCurrent(generation)
             && this.store.state.selectedFileId === file.id
             && this.store.state.sourceMode === 'local';
+        const tracking = { fileId: file.id, generation, label: file.entry.label };
+        this.activeAnalysis = tracking;
+        let previewRows = this.store.state.previewRows;
         this.store.update({
             busy: true,
             progress: `Analyzing ${file.entry.label}…`,
@@ -1417,7 +1558,7 @@ export class UiController {
                 filePath: file.absolutePath,
                 allowedRoot: file.allowedRoot,
                 token: token.token,
-                maxRows: this.store.state.previewRows,
+                maxRows: previewRows,
                 progress: {
                     report: ({ message }) => {
                         if (current() && message) {
@@ -1447,25 +1588,58 @@ export class UiController {
             if (!current()) {
                 return;
             }
+            let preview = supportsPreview(result.metadata) ? result.preview : null;
+            // A preview-size change during analysis is applied here rather
+            // than by cancelling the analysis.
+            while (preview && this.store.state.previewRows !== previewRows) {
+                previewRows = this.store.state.previewRows;
+                preview = await this.service.previewAnalyzed({
+                    filePath: file.absolutePath,
+                    allowedRoot: file.allowedRoot,
+                    metadata: result.metadata,
+                    maxRows: previewRows,
+                    token: token.token,
+                });
+                if (!current()) {
+                    return;
+                }
+            }
             this.rawMetadata = result.metadata;
             const elapsedMs = this.host.now() - started;
-            this.applyMetadata(
-                result.metadata, elapsedMs, true,
-                supportsPreview(result.metadata) ? result.preview : null,
-            );
+            this.applyMetadata(result.metadata, elapsedMs, true, preview);
             if (!this.firstAnalysisLogged) {
                 this.firstAnalysisLogged = true;
                 this.host.log(`First native analysis completed in ${Math.round(elapsedMs)} ms.`);
             }
 
-            this.store.update({ busy: false, progress: null });
+            const exporting = this.exportTokenSource !== undefined;
+            this.store.update({ busy: exporting, progress: exporting ? 'Preparing export…' : null });
         } catch (error) {
             this.failIfCurrent(generation, error);
+        } finally {
+            if (this.activeAnalysis === tracking) {
+                this.activeAnalysis = undefined;
+            }
         }
+    }
+
+    /** The selected file's full analysis, while it is still running. */
+    private runningAnalysis(fileId?: string): { readonly label: string } | undefined {
+        const active = this.activeAnalysis;
+        return active
+            && this.isCurrent(active.generation)
+            && this.store.state.selectedFileId === active.fileId
+            && (fileId === undefined || fileId === active.fileId)
+            ? active
+            : undefined;
     }
 
     private async refreshPreview(): Promise<void> {
         const file = this.store.selected;
+        if (file && this.runningAnalysis(file.id)) {
+            // The running analysis reads the new row count when it finishes.
+            return;
+        }
         const metadata = this.rawMetadata;
         if (!file || (metadata && !supportsPreview(metadata))) {
             return;
@@ -1625,6 +1799,10 @@ export class UiController {
             });
             return;
         }
+        const parserOverrides =
+            Object.keys(state.parserOverrides).length > 0
+                ? { ...state.parserOverrides }
+                : undefined;
         const generated = this.service.generateStatements({
             metadata: {
                 ...this.rawMetadata,
@@ -1639,10 +1817,7 @@ export class UiController {
             storageUrl: state.storageUrl || null,
             dataSourceType: state.dataSourceType,
             formatName: state.formatName || null,
-            parserOverrides:
-                Object.keys(state.parserOverrides).length > 0
-                    ? { ...state.parserOverrides }
-                    : undefined,
+            parserOverrides,
         });
         const credentialSetup = generateCredentialSetup({
             dataSource: state.dataSource || 'MyDataSource',
@@ -1655,7 +1830,10 @@ export class UiController {
                 state.storageUrl || null,
                 this.rawMetadata.file_name,
             ),
-            metadata: this.rawMetadata,
+            // Mirror generateStatements, so a format override reaches both.
+            metadata: parserOverrides
+                ? { ...this.rawMetadata, parser_overrides: parserOverrides }
+                : this.rawMetadata,
             storageGoal: state.storageGoal,
         });
         const statements: GeneratedStatements = {
@@ -1858,20 +2036,36 @@ export class UiController {
             return;
         }
 
-        const { token, generation } = this.begin();
+        // Exporting reads every file on its own token, so it never cancels
+        // the selected file's in-flight analysis.
+        this.exportTokenSource?.cancel();
+        const token = new SimpleCancellationTokenSource();
+        this.exportTokenSource = token;
+        const generation = this.generation;
+        const isCurrent = (): boolean =>
+            this.isCurrent(generation) && !token.token.isCancellationRequested;
+        const settledProgress = (): { busy: boolean; progress: string | null } => {
+            const running = this.runningAnalysis();
+            return {
+                busy: running !== undefined,
+                progress: running ? `Analyzing ${running.label}…` : null,
+            };
+        };
         const entries: Array<{ metadata: FileMetadata; file: RegisteredFile }> = [];
+        const failed: Array<{ label: string; error: string }> = [];
         const budget = Math.min(files.length, MAX_EXPORT_FILES);
         this.store.update({ busy: true, progress: 'Preparing export…', error: null });
         try {
             for (let index = 0; index < budget; index += 1) {
                 const registered = await this.store.identifyFile(files[index].id);
-                if (!this.isCurrent(generation)) {
+                if (!isCurrent()) {
                     return;
                 }
                 if (!registered) {
                     continue;
                 }
                 this.store.update({
+                    busy: true,
                     progress: `Analyzing ${files[index].label} (${index + 1}/${budget})…`,
                 });
                 const metadata = await this.service.analyze({
@@ -1879,19 +2073,34 @@ export class UiController {
                     allowedRoot: registered.allowedRoot,
                     token: token.token,
                 });
-                if (!this.isCurrent(generation)) {
+                if (!isCurrent()) {
                     return;
+                }
+                if (metadata.error) {
+                    failed.push({ label: registered.entry.label, error: redact(metadata.error) });
+                    continue;
                 }
                 entries.push({ metadata, file: registered });
             }
             const state = this.store.state;
-            const seen = new Set<string>();
+            if (entries.length === 0) {
+                this.store.update({
+                    ...settledProgress(),
+                    error: failed.length > 0
+                        ? `No file could be analyzed for export: ${failed.map((entry) => entry.label).join(', ')}.`
+                        : 'Analyze a file before exporting.',
+                });
+                return;
+            }
+            const ledger: PrerequisiteLedger = { definitions: new Map(), conflicts: new Set() };
             const missing = new Set<string>();
-            const script = entries.map(({ metadata, file }) => {
+            const skippedComments = failed.map(({ label, error }) =>
+                `-- Skipped ${sqlComment(label)}: ${sqlComment(error)}`);
+            const chunks = entries.map(({ metadata, file }) => {
                 const matched = this.matchingSettings(this.store.settingsFor(file), metadata);
                 matched.missing.forEach((column) => missing.add(column));
                 const settings = matched.settings;
-                return deduplicateSharedPrerequisites(this.service.generateCompleteDocument({
+                return deduplicateExportPrerequisites(this.service.generateCompleteDocument({
                     metadata: { ...metadata, sql_type_overrides: { ...settings.columnOverrides } },
                     tableName: settings.tableName || null,
                     schemaName: settings.schemaName || 'dbo',
@@ -1901,24 +2110,47 @@ export class UiController {
                     parserOverrides: { ...settings.parserOverrides },
                     authMethod: state.authMethod || null,
                     targetPlatform: state.platform,
-                    storageUrl: state.storageUrl || null,
+                    storageUrl: exportStorageUrl(
+                        state.storageUrl,
+                        path.relative(file.allowedRoot, file.absolutePath),
+                        state.azureFolderPreview !== null,
+                    ),
                     dataSourceType: state.dataSourceType,
-                }), seen);
-            }).join('\n\n');
-            if (!this.isCurrent(generation)) {
+                }), ledger);
+            });
+            const script = [
+                ...(skippedComments.length > 0 ? [skippedComments.join('\n')] : []),
+                ...chunks,
+            ].join('\n\n');
+            if (!isCurrent()) {
                 return;
             }
+            const conflicts = [...ledger.conflicts];
             this.store.update({
-                busy: false,
-                progress: null,
+                ...settledProgress(),
                 notice: [
                     files.length > budget ? `Exported the first ${budget} of ${files.length} files.` : '',
+                    failed.length > 0
+                        ? `Skipped ${failed.length} ${failed.length === 1 ? 'file' : 'files'} that could not be analyzed: ${failed.map((entry) => entry.label).join(', ')}.`
+                        : '',
+                    conflicts.length > 0
+                        ? `Different definitions share the name ${conflicts.slice(0, 8).join(', ')}; only the first was kept and later ones are commented out. Give each a unique name.`
+                        : '',
                     this.missingColumnsNotice([...missing]),
                 ].filter(Boolean).join(' ') || null,
             });
             await this.deliverExport('sql-file-detection-tool.sql', script);
         } catch (error) {
-            this.failIfCurrent(generation, error);
+            if (error instanceof CancellationError || !isCurrent()) {
+                return;
+            }
+            const message = redact(describeError(error));
+            this.host.log(`Export failed: ${message}`);
+            this.store.update({ ...settledProgress(), error: message });
+        } finally {
+            if (this.exportTokenSource === token) {
+                this.exportTokenSource = undefined;
+            }
         }
     }
 
