@@ -28,6 +28,7 @@ import { generateOpenrowset } from '../../native/sql/openrowset';
 import {
     DEFAULT_TARGET_PLATFORM,
     PLATFORMS,
+    mapTypeToSql,
     normalizePlatform,
 } from '../../native/sql/typeMapping';
 import { TARGET_TABLE_MAX_COLUMNS } from '../../native/limits';
@@ -1570,5 +1571,212 @@ describe('individual statement tabs stay bare', () => {
         });
         assert.ok(statements.credential_setup.includes('CREATE EXTERNAL DATA SOURCE'));
         assert.ok(!statements.credential_setup.includes('sys.external_data_sources'));
+    });
+});
+
+describe('review round 1 regressions', () => {
+    const BLOB_URL = 'https://acct.blob.core.windows.net/container/folder/orders.json';
+
+    function jsonDocMetadata(
+        jsonFormat: 'array' | 'object' | 'ndjson',
+    ): GeneratorMetadata {
+        const name = jsonFormat === 'ndjson' ? 'orders.ndjson' : 'orders.json';
+        return {
+            file_path: `C:/data/${name}`,
+            file_name: name,
+            file_type: 'json',
+            file_size: 2048,
+            encoding: 'utf-8',
+            json_format: jsonFormat,
+            json_nesting: { customer: 'object' },
+            schema: [
+                ['order_id', 'int64'],
+                ['customer', 'object'],
+            ],
+        };
+    }
+
+    function bracketedIdentifiers(sql: string): string[] {
+        return [...sql.matchAll(/\[((?:[^\]]|\]\])*)\]/g)].map((match) =>
+            match[1].replace(/\]\]/g, ']'),
+        );
+    }
+
+    it('previews JSON_MODIFY without mutating the document the INSERT loads', () => {
+        const sql = generateJsonFunctions(jsonDocMetadata('array'), {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: BLOB_URL,
+        });
+        assert.match(sql, /SELECT JSON_MODIFY\(@json, '\$\.order_id', 'new_value'\) AS modified_json;/);
+        assert.doesNotMatch(sql, /^SET @json = JSON_MODIFY/m);
+        assert.match(sql, /FROM OPENJSON\(@json\)\nWITH \(/);
+    });
+
+    it('loads every remote NDJSON line in the INSERT, not just the demo row', () => {
+        const sql = generateJsonFunctions(jsonDocMetadata('ndjson'), {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: BLOB_URL.replace('orders.json', 'orders.ndjson'),
+        });
+        assert.match(sql, /DECLARE @ndjson TABLE \(json_doc NVARCHAR\(MAX\) NOT NULL\);/);
+        assert.match(sql, /SELECT TOP \(1\) @json = json_doc FROM @ndjson;/);
+        const insert = sql.slice(sql.indexOf('INSERT INTO [dbo]'));
+        assert.match(insert, /FROM @ndjson AS \[src\]\nCROSS APPLY OPENJSON\(\[src\]\.json_doc\)/);
+        assert.doesNotMatch(insert, /FROM OPENJSON\(@json\)/);
+    });
+
+    it('expands nested values from the root of a single-object document', () => {
+        for (const format of ['object', 'ndjson'] as const) {
+            const sql = generateJsonFunctions(jsonDocMetadata(format), {
+                targetPlatform: 'azure_sql_db',
+                storageUrl: BLOB_URL,
+            });
+            assert.match(sql, /FROM OPENJSON\(@json, '\$\.customer'\) AS child;/, format);
+            assert.doesNotMatch(sql, /CROSS APPLY OPENJSON\(parent\.\[value\]/, format);
+        }
+        const arraySql = generateJsonFunctions(jsonDocMetadata('array'), {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: BLOB_URL,
+        });
+        assert.match(arraySql, /CROSS APPLY OPENJSON\(parent\.\[value\], '\$\.customer'\)/);
+    });
+
+    it('renders real control-character parser overrides as hex, never a space', () => {
+        const metadata: GeneratorMetadata = {
+            ...csvMetadata(),
+            parser_overrides: { rowTerminator: '\n', quoteCharacter: '\t' },
+        };
+        const bulk = generateBulkInsert(metadata, { targetPlatform: 'sql_server_2022' });
+        assert.match(bulk, /ROWTERMINATOR\s*= '0x0a'/);
+        assert.match(bulk, /FIELDQUOTE\s*= '0x09'/);
+        assert.doesNotMatch(bulk, /(ROWTERMINATOR|FIELDQUOTE)\s*= ' '/);
+
+        const crlf = generateBulkInsert(
+            { ...csvMetadata(), parser_overrides: { rowTerminator: '\r\n' } },
+            { targetPlatform: 'sql_server_2022' },
+        );
+        assert.match(crlf, /ROWTERMINATOR\s*= '\\r\\n'/);
+
+        const format = generateExternalFileFormat(metadata, {
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(format, /STRING_DELIMITER = '0x09'/);
+    });
+
+    it('keeps derived identifiers within the 128-character limit', () => {
+        const longName = 'n'.repeat(128);
+        const bulk = generateBulkInsert(csvMetadata(), {
+            targetPlatform: 'azure_sql_db',
+            storageUrl: STORAGE_URLS.azure_blob,
+            dataSource: longName,
+        });
+        assert.match(bulk, new RegExp(`\\[${'n'.repeat(123)}_Bulk\\]`));
+        const fabric = generateBulkInsert(csvMetadata(), {
+            targetPlatform: 'fabric_sql_db',
+            storageUrl: STORAGE_URLS.onelake,
+            tableName: longName,
+        });
+        assert.match(fabric, /\[stg_n+\]/);
+        const practices = generateBestPractices(
+            { ...csvMetadata(), schema: [[longName, 'int64']] },
+            { targetPlatform: 'azure_sql_db' },
+        );
+        assert.match(practices, /_nulls\]/);
+        for (const sql of [bulk, fabric, practices]) {
+            for (const identifier of bracketedIdentifiers(sql)) {
+                assert.ok(identifier.length <= 128, `${identifier.length}: ${identifier}`);
+            }
+        }
+    });
+
+    it('applies the same header default to FIRSTROW and FIRST_ROW', () => {
+        const metadata: GeneratorMetadata = { ...csvMetadata(), has_header: undefined };
+        const bulk = generateBulkInsert(metadata, { targetPlatform: 'sql_server_2022' });
+        const format = generateExternalFileFormat(metadata, {
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(bulk, /FIRSTROW\s*= 2,/);
+        assert.match(format, /FIRST_ROW = 2/);
+    });
+
+    it('honours anonymous access for SQL Server 2019 Azure storage', () => {
+        for (const storageGoal of [null, 'bulk_insert'] as const) {
+            const sql = generateCredentialSetup({
+                metadata: csvMetadata(),
+                targetPlatform: 'sql_server_2019',
+                storageUrl: STORAGE_URLS.azure_blob,
+                authMethod: 'public',
+                storageGoal,
+            });
+            assert.match(sql, /CREATE EXTERNAL DATA SOURCE/, String(storageGoal));
+            assert.doesNotMatch(
+                sql,
+                /CREATE MASTER KEY|CREATE DATABASE SCOPED CREDENTIAL/,
+                String(storageGoal),
+            );
+        }
+    });
+
+    it('explains the missing Excel file format without a version hint', () => {
+        const sql = generateCredentialSetup({
+            metadata: { ...csvMetadata(), file_type: 'excel', file_name: 'book.xlsx' },
+            targetPlatform: 'sql_server_2025',
+            storageUrl: STORAGE_URLS.azure_blob,
+            storageGoal: 'create_external_table',
+        });
+        assert.match(sql, /EXTERNAL DATA SOURCE SETUP \(EXCEL\)/);
+        assert.doesNotMatch(sql, /SQL Server 2022 or later is required/);
+        assert.doesNotMatch(sql, /SETUP \(\)/);
+    });
+
+    it('maps Arrow intervals explicitly instead of by substring', () => {
+        // A month interval is one 32-bit month count; day-time and
+        // month-day-nano intervals have no SQL Server type, so they stay text
+        // rather than matching "time" (TIME(7)) or "int" (INT).
+        assert.strictEqual(mapTypeToSql('month_interval'), 'INT');
+        assert.strictEqual(mapTypeToSql('day_time_interval'), 'NVARCHAR(MAX)');
+        assert.strictEqual(mapTypeToSql('month_day_nano_interval'), 'NVARCHAR(MAX)');
+    });
+
+    it('labels the file size with a single unit', () => {
+        const practices = generateBestPractices(
+            { ...csvMetadata(), file_size: 1572864 },
+            { targetPlatform: 'azure_sql_db' },
+        );
+        assert.match(practices, /1\.5 MB/);
+        assert.doesNotMatch(practices, /MB MB/);
+    });
+
+    it('points BULK INSERT at the file when the storage URL is a folder', () => {
+        const sql = generateBulkInsert(
+            { ...csvMetadata(), file_name: 'b.csv', file_path: 'C:/data/b.csv' },
+            {
+                targetPlatform: 'azure_sql_db',
+                storageUrl: 'https://acct.blob.core.windows.net/c/folder/',
+            },
+        );
+        assert.match(sql, /BULK INSERT[\s\S]*FROM 'folder\/b\.csv'/);
+    });
+
+    it('gives differently delimited CSV-family files distinct default format names', () => {
+        const tsv: GeneratorMetadata = { ...csvMetadata(), delimiter: '\t' };
+        const csvAll = generateAllStatements(csvMetadata(), {
+            targetPlatform: 'sql_server_2022',
+            storageUrl: STORAGE_URLS.adls,
+        });
+        const tsvAll = generateAllStatements(tsv, {
+            targetPlatform: 'sql_server_2022',
+            storageUrl: STORAGE_URLS.adls,
+        });
+        assert.match(csvAll.external_file_format, /\[ff_csv_format\]/);
+        const tsvName = /CREATE EXTERNAL FILE FORMAT \[(ff_csv_[0-9a-f]{8}_format)\]/.exec(
+            tsvAll.external_file_format,
+        );
+        assert.ok(tsvName, tsvAll.external_file_format);
+        assert.ok(tsvAll.create_external_table.includes(`[${tsvName[1]}]`));
+        assert.strictEqual(
+            generateExternalFileFormat(tsv, { targetPlatform: 'sql_server_2022' })
+                .includes(`[${tsvName[1]}]`),
+            true,
+        );
     });
 });

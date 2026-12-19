@@ -413,6 +413,15 @@ export function mapTypeToSql(dataType: unknown, maxLength?: number | null): stri
         return 'NVARCHAR(MAX)';
     }
 
+    // Arrow intervals must not reach the substring fallback, where
+    // `day_time_interval` would match "time" (TIME(7)) and
+    // `month_day_nano_interval` would match "int". A month interval is a
+    // single 32-bit month count; the multi-part intervals have no SQL Server
+    // equivalent and are kept as text.
+    if (lowered.includes('interval')) {
+        return lowered === 'month_interval' ? 'INT' : 'NVARCHAR(MAX)';
+    }
+
     for (const key of SUBSTRING_TYPE_KEYS) {
         if (lowered.includes(key)) {
             return VARIABLE_STRING_TYPES.has(key)

@@ -114,5 +114,7 @@ export {
     cleanIdentifier,
     escapeIdentifier,
     quoteLiteral,
+    splitGoBatches,
+    sqlComment,
     validateUniqueColumnNames,
 } from './sql/escaping';

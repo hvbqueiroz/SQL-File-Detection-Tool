@@ -153,6 +153,38 @@ export function displayFileName(metadata: GeneratorMetadata): string {
 }
 
 /**
+ * Whether the delimited file's first row is a header.
+ *
+ * One shared answer for every reader: `OPENROWSET`/`BULK INSERT` (`FIRSTROW`)
+ * and `CREATE EXTERNAL FILE FORMAT` (`FIRST_ROW`) must skip the same rows for
+ * the same metadata. A missing `has_header` defaults to true, as the Python
+ * generator does for its readers.
+ */
+export function csvHasHeader(metadata: GeneratorMetadata): boolean {
+    const firstRow = metadata.parser_overrides?.firstRow;
+    return firstRow === undefined ? metadata.has_header ?? true : firstRow > 1;
+}
+
+/**
+ * Render a row terminator or quote character for a T-SQL string literal.
+ *
+ * {@link quoteLiteral} collapses control characters to a space, which would
+ * silently turn a real CR/LF/TAB override into `' '`. A single control
+ * character therefore becomes the hexadecimal form that `ROWTERMINATOR`,
+ * `FIELDQUOTE` and `STRING_DELIMITER` accept (`'0x0a'`, `'0x09'`), and a
+ * longer value spells TAB/CR/LF with the documented backslash escapes
+ * (`'\r\n'`). Hex is used for a lone LF because `'\n'` means CRLF to
+ * `BULK INSERT`.
+ */
+export function terminatorLiteral(value: string): string {
+    // eslint-disable-next-line no-control-regex
+    if (value.length === 1 && /[\x00-\x1f]/.test(value)) {
+        return `0x${value.charCodeAt(0).toString(16).padStart(2, '0')}`;
+    }
+    return quoteLiteral(displayDelimiter(value));
+}
+
+/**
  * Build the shared CSV reader options from detected file metadata.
  *
  * Emits `FORMAT`, `FIRSTROW`, `FIELDTERMINATOR`, `ROWTERMINATOR` and
@@ -171,9 +203,7 @@ export function csvReaderOptions(
 
     const overrides = metadata.parser_overrides;
     const delimiter = stringOr(overrides?.fieldDelimiter ?? metadata.delimiter, ',');
-    const hasHeader = overrides?.firstRow === undefined
-        ? metadata.has_header ?? true
-        : overrides.firstRow > 1;
+    const hasHeader = csvHasHeader(metadata);
     const firstRow = overrides?.firstRow ?? (hasHeader ? 2 : 1);
     const encoding = stringOr(metadata.encoding, 'utf-8').toUpperCase();
     const codepage = stringOr(overrides?.codepage ?? metadata.codepage, '65001');
@@ -190,14 +220,14 @@ export function csvReaderOptions(
                 ? '        -- skip the header row'
                 : '        -- no header row detected'),
         `${pad}${padRight('FIELDTERMINATOR', width)} = '${delimEscaped}',`,
-        `${pad}${padRight('ROWTERMINATOR', width)} = '${quoteLiteral(rowTerminator)}',` +
+        `${pad}${padRight('ROWTERMINATOR', width)} = '${terminatorLiteral(rowTerminator)}',` +
             (overrides?.rowTerminator === undefined
                 ? "        -- LF (use '0x0d0a' for CRLF)"
                 : '        -- user override'),
         ...(overrides?.quoteCharacter === undefined
             ? []
             : [
-                  `${pad}${padRight('FIELDQUOTE', width)} = '${quoteLiteral(
+                  `${pad}${padRight('FIELDQUOTE', width)} = '${terminatorLiteral(
                       overrides.quoteCharacter,
                   )}',`,
               ]),
@@ -518,9 +548,7 @@ export function determineFormatConfig(
             metadata.parser_overrides?.fieldDelimiter ?? metadata.delimiter,
             ',',
         );
-        const hasHeader = metadata.parser_overrides?.firstRow === undefined
-            ? metadata.has_header ?? false
-            : metadata.parser_overrides.firstRow > 1;
+        const hasHeader = csvHasHeader(metadata);
         return formatConfig({
             format_type: 'DELIMITEDTEXT',
             field_terminator: delimiter.split('\t').join('\\t'),
@@ -585,6 +613,54 @@ export function determineFormatConfig(
 /** Column names as a plain list, used by best-practice validation SQL. */
 export function schemaColumnNames(schema: readonly SchemaField[]): string[] {
     return schema.map(([name]) => name);
+}
+
+/** FNV-1a (32-bit) over UTF-16 code units, as 8 lowercase hex digits. */
+function shortHash(value: string): string {
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < value.length; index++) {
+        hash ^= value.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * Default `CREATE EXTERNAL FILE FORMAT` name when the caller gives none.
+ *
+ * CSV and TSV (or a UTF-16 / headerless CSV) share `file_type = 'csv'` but
+ * need different format options, so a single `ff_csv_format` name would make
+ * a multi-file script define one format and silently reuse it for the other.
+ * The common comma / double-quote / header / UTF-8 layout keeps the plain
+ * `ff_csv_format`; any other delimited layout gets a short deterministic
+ * suffix derived from its effective options.
+ */
+export function defaultExternalFormatName(metadata: GeneratorMetadata): string {
+    const fileType = stringOr(metadata.file_type, 'csv');
+    const base = `ff_${fileType}_format`;
+    const config = determineFormatConfig(metadata);
+    if (fileType !== 'csv' || config.format_type !== 'DELIMITEDTEXT') {
+        return base;
+    }
+    const canonical =
+        config.field_terminator === ',' &&
+        config.string_delimiter === '"' &&
+        config.first_row === 2 &&
+        config.encoding === 'UTF8' &&
+        config.date_format === null &&
+        !config.use_type_default;
+    if (canonical) {
+        return base;
+    }
+    const key = JSON.stringify([
+        config.field_terminator,
+        config.string_delimiter,
+        config.first_row,
+        config.encoding,
+        config.date_format,
+        config.use_type_default,
+    ]);
+    return `ff_${fileType}_${shortHash(key)}_format`;
 }
 
 /**
