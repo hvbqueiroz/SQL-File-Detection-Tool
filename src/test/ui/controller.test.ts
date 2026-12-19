@@ -3088,6 +3088,38 @@ test('export all resolves a folder URL from the common directory of files added 
     }
 });
 
+test('export all keeps folder-relative paths when another file in the layout fails', async () => {
+    const record = recorder();
+    const north = path.join(record.downloadDir, 'north', 'sales.csv');
+    const south = path.join(record.downloadDir, 'south', 'sales.csv');
+    for (const file of [north, south]) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, 'id,value\n1,2\n');
+    }
+    class FailingService extends NativeAnalysisService {
+        override async analyze(request: AnalysisRequest) {
+            const metadata = await super.analyze(request);
+            return request.filePath === south && !request.cooperative
+                ? { ...metadata, error: 'corrupt' }
+                : metadata;
+        }
+    }
+    const ui = controller(record, { service: new FailingService() });
+    try {
+        record.saveResult = path.join(record.downloadDir, 'out.sql');
+        await ui.loadFiles([north, south]);
+        await ui.handle({ type: 'setPlatform', platform: 'sql_server_2022' });
+        await ui.handle({ type: 'setStorageUrl', value: 'https://acct.blob.core.windows.net/c/folder/' });
+        await ui.handle({ type: 'exportAllSql' });
+        const sql = record.saved[0].content;
+        assert.match(sql, /folder\/north\/sales\.csv/);
+        assert.doesNotMatch(sql, /folder\/sales\.csv/);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
 test('a platform change keeps public access for a retained Azure location and clears stale remote state', async () => {
     const record = recorder();
     const ui = controller(record);

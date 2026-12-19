@@ -2096,7 +2096,7 @@ export class UiController {
             };
         };
         const entries: Array<{ metadata: FileMetadata; file: RegisteredFile }> = [];
-        const failed: Array<{ label: string; error: string }> = [];
+        const failed: Array<{ label: string; error: string; file: RegisteredFile }> = [];
         const budget = Math.min(files.length, MAX_EXPORT_FILES);
         this.store.update({ error: null });
         reportProgress('Preparing export…');
@@ -2119,7 +2119,7 @@ export class UiController {
                     return;
                 }
                 if (metadata.error) {
-                    failed.push({ label: registered.entry.label, error: redact(metadata.error) });
+                    failed.push({ label: registered.entry.label, error: redact(metadata.error), file: registered });
                     continue;
                 }
                 entries.push({ metadata, file: registered });
@@ -2180,15 +2180,18 @@ export class UiController {
      */
     private buildExportScript(
         entries: ReadonlyArray<{ metadata: FileMetadata; file: RegisteredFile }>,
-        failed: ReadonlyArray<{ label: string; error: string }>,
+        failed: ReadonlyArray<{ label: string; error: string; file: RegisteredFile }>,
         state: AppStateSnapshot,
         selectedPath: string | null,
     ): { sql: string; notices: string[] } {
-        const common = commonDirectory(entries.map(({ file }) => path.dirname(file.absolutePath)));
+        // The layout includes files whose analysis failed, so skipping one never
+        // shifts the others' paths below the storage URL.
+        const layoutFiles = [...entries.map(({ file }) => file), ...failed.map(({ file }) => file)];
+        const common = commonDirectory(layoutFiles.map((file) => path.dirname(file.absolutePath)));
         // Files added one by one each have their own directory as root, so
         // folder-relative URLs must then be taken from their common directory
         // or north/sales.csv and south/sales.csv would share one blob.
-        const roots = new Set(entries.map(({ file }) => {
+        const roots = new Set(layoutFiles.map((file) => {
             const resolved = path.resolve(file.allowedRoot);
             return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
         }));
