@@ -2095,8 +2095,8 @@ export class UiController {
                 progress: running ? `Analyzing ${running.label}…` : null,
             };
         };
-        const entries: Array<{ metadata: FileMetadata; file: RegisteredFile }> = [];
-        const failed: Array<{ label: string; error: string; file: RegisteredFile; metadata: FileMetadata }> = [];
+        const entries: Array<{ metadata: FileMetadata; file: RegisteredFile; order: number }> = [];
+        const failed: Array<{ label: string; error: string; file: RegisteredFile; metadata: FileMetadata; order: number }> = [];
         const budget = Math.min(files.length, MAX_EXPORT_FILES);
         this.store.update({ error: null });
         reportProgress('Preparing export…');
@@ -2124,10 +2124,11 @@ export class UiController {
                         error: redact(metadata.error),
                         file: registered,
                         metadata,
+                        order: index,
                     });
                     continue;
                 }
-                entries.push({ metadata, file: registered });
+                entries.push({ metadata, file: registered, order: index });
             }
             const state = this.store.state;
             if (entries.length === 0) {
@@ -2184,8 +2185,8 @@ export class UiController {
      * commented out as a whole so none of its statements run against it.
      */
     private buildExportScript(
-        entries: ReadonlyArray<{ metadata: FileMetadata; file: RegisteredFile }>,
-        failed: ReadonlyArray<{ label: string; error: string; file: RegisteredFile; metadata: FileMetadata }>,
+        entries: ReadonlyArray<{ metadata: FileMetadata; file: RegisteredFile; order: number }>,
+        failed: ReadonlyArray<{ label: string; error: string; file: RegisteredFile; metadata: FileMetadata; order: number }>,
         state: AppStateSnapshot,
         selectedPath: string | null,
     ): { sql: string; notices: string[] } {
@@ -2217,10 +2218,13 @@ export class UiController {
             return { metadata, file, matched, derived, explicit };
         };
         const plans = entries.map(({ metadata, file }) => planFor(metadata, file));
-        // Failed files still take part in naming (appended after the analysed
-        // ones), so a failure never changes which table another file loads.
-        const namingPlans = [...plans, ...failed.map(({ metadata, file }) => planFor(metadata, file))];
-        const names = assignExportTableNames(namingPlans.map((plan) => ({
+        // Names are assigned in the original request order including failed
+        // files, so a failure never changes which table another file loads.
+        const namingPlans = [
+            ...entries.map((entry, index) => ({ plan: plans[index]!, order: entry.order })),
+            ...failed.map(({ metadata, file, order }) => ({ plan: planFor(metadata, file), order })),
+        ].sort((a, b) => a.order - b.order).map(({ plan }) => plan);
+        const assignments = assignExportTableNames(namingPlans.map((plan) => ({
             schemaName: plan.matched.settings.schemaName || 'dbo',
             derivedName: plan.derived,
             explicitName: plan.explicit,
@@ -2231,6 +2235,7 @@ export class UiController {
                     .split(path.sep)
                     .join('/'),
         })));
+        const names = plans.map((plan) => assignments[namingPlans.indexOf(plan)]!);
 
         const ledger = createPrerequisiteLedger();
         const missing = new Set<string>();

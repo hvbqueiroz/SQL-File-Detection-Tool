@@ -436,11 +436,10 @@ export class NativeAnalysisService {
             const filePath = filePathOf(entry);
             return common !== null && filePath !== null ? path.relative(common, filePath) : null;
         };
-        // Failed files take part in naming after the analysed ones, so a
-        // failure never changes which table another file loads into.
-        const failedEntries = request.entries.filter((entry) => !entries.includes(entry));
-        const namingEntries = [...entries, ...failedEntries];
-        const names = assignExportTableNames(namingEntries.map((entry) => {
+        // Names are assigned in the original request order including failed
+        // files, so a failure never changes which table another file loads.
+        const namingEntries = request.entries;
+        const allNames = assignExportTableNames(namingEntries.map((entry) => {
             const relative = relativeOf(entry);
             return {
                 schemaName,
@@ -451,6 +450,7 @@ export class NativeAnalysisService {
                     : path.dirname(relative).split(/[\\/]+/).filter((part) => part !== '.').join('/'),
             };
         }));
+        const names = entries.map((entry) => allNames[request.entries.indexOf(entry)]!);
         const sharedUrl = request.storageUrl || null;
         const sharedHead = sharedUrl?.split(/[?#]/, 1)[0] ?? '';
         const sharedSuffix = sharedUrl?.slice(sharedHead.length) ?? '';

@@ -1038,6 +1038,16 @@ describe('service facade', () => {
         });
         assert.match(layout, /FROM 'data\/north\/sales_scalars\.csv'/);
         assert.match(layout, /CREATE TABLE \[dbo\]\.\[north_sales_scalars\]/, 'a failed sibling keeps the name stable');
+
+        // Same stem in one folder: the survivor keeps its suffixed name.
+        const tsv = await analyze('data sample/csv/sales_scalars.tsv');
+        const failedCsv: typeof csv = { ...csv, error: 'failed' };
+        const sameStem = service.generateMultiFileScript({
+            entries: [{ metadata: failedCsv }, { metadata: tsv }],
+            targetPlatform: 'sql_server_2022',
+        });
+        assert.match(sameStem, /CREATE TABLE \[dbo\]\.\[sales_scalars_2\]/);
+        assert.doesNotMatch(sameStem, /CREATE TABLE \[dbo\]\.\[sales_scalars\]\s/);
         const named = service.generateMultiFileScript({
             entries: [{ metadata: at('north') }, { metadata: failedSouth }],
             storageUrl: 'https://acct.blob.core.windows.net/c/data/south/sales_scalars.csv',
