@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [1.1.26] - 2026-12-19
+
+### Added
+
+- **Analyze remote file** inspects one CSV, text, JSON, or Parquet file in a
+  public Azure container on request. It downloads a copy of up to 256 MiB
+  anonymously (no credentials, redirects refused) into a private temporary
+  folder, analyzes it to fill Metadata, Schema, and Preview, and keeps the
+  generated SQL reading from the storage URL. The copy is deleted when the
+  location or source changes, another remote analysis starts, or the panel
+  closes. Private containers report that the file must be downloaded and
+  analyzed locally.
+
 ## [1.1.25] - 2026-12-19
 
 ### Changed

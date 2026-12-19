@@ -3256,3 +3256,239 @@ test('credential setup honours the same format override as the generated stateme
         cleanup(record);
     }
 });
+
+const REMOTE_PARQUET = path.join(SAMPLES, 'parquet', 'all_types.parquet');
+const REMOTE_URL = 'abfss://filesamples@publicsamples.dfs.core.windows.net/parquet/all_types.parquet';
+
+function remoteCopies(root: string): string[] {
+    return fs.readdirSync(root).filter((name) => name.startsWith('sqlfdt-remote-'));
+}
+
+async function waitForNoRemoteCopies(root: string): Promise<void> {
+    for (let i = 0; i < 200 && remoteCopies(root).length > 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(remoteCopies(root), []);
+}
+
+async function remoteController(
+    record: Recorder,
+    fetchImpl: (url: string, init: RequestInit) => Promise<Response>,
+    service?: NativeAnalysisService,
+) {
+    const urls: string[] = [];
+    const azure = new AzureBrowser({ authentication: new MicrosoftAuthentication(async () => undefined) });
+    const ui = controller(record, {
+        azure,
+        ...(service ? { service } : {}),
+        remoteTempRoot: record.downloadDir,
+        remoteFetch: async (url: string, init: RequestInit & { signal: AbortSignal }) => {
+            urls.push(url);
+            return fetchImpl(url, init);
+        },
+    });
+    await ui.handle({ type: 'openAzureBrowser' });
+    await ui.handle({ type: 'setStorageUrl', value: REMOTE_URL });
+    await settle();
+    return { ui, urls };
+}
+
+test('Analyze remote file downloads a public Azure copy and keeps SQL on the storage URL', { timeout: 20_000 }, async () => {
+    const record = recorder();
+    const bytes = fs.readFileSync(REMOTE_PARQUET);
+    const { ui, urls } = await remoteController(record, async () => new Response(bytes, {
+        status: 200,
+        headers: { 'content-length': String(bytes.length) },
+    }));
+    try {
+        assert.equal(snapshot(record).sourceMode, 'azure');
+        assert.equal(snapshot(record).remoteSchema?.status, 'not_analyzed');
+        assert.equal(snapshot(record).remoteAnalyzable, true);
+        assert.equal(snapshot(record).metadata, null);
+        assert.deepEqual(urls, []);
+
+        await ui.handle({ type: 'analyzeRemoteFile' });
+        await settle();
+        const state = snapshot(record);
+        assert.deepEqual(urls, ['https://publicsamples.blob.core.windows.net/filesamples/parquet/all_types.parquet']);
+        assert.equal(state.error, null);
+        assert.equal(state.busy, false);
+        assert.equal(state.remoteSchema?.status, 'analyzed');
+        assert.equal(state.metadata?.file_type, 'parquet');
+        assert.ok((state.metadata?.schema?.length ?? 0) > 3);
+        assert.ok((state.preview?.rows.length ?? 0) > 0);
+        assert.ok(Object.keys(state.recommendedSqlTypes).length > 3);
+        assert.equal(state.metadata?.file_path, state.storageUrl);
+        assert.equal(state.metadata?.file_name, 'all_types.parquet');
+        assert.match(state.notice ?? '', /Analyzed a downloaded copy of the public Azure file \(\d+ KB\)/);
+        assert.equal(remoteCopies(record.downloadDir).length, 1);
+
+        const sql = Object.values(state.statements ?? {}).join('\n');
+        const column = state.metadata?.schema?.[0]?.[0] ?? '';
+        assert.ok(column && sql.includes(column), 'generated SQL uses the analyzed columns');
+        assert.match(sql, /publicsamples/);
+        assert.match(sql, /all_types\.parquet/);
+        assert.ok(!sql.includes(record.downloadDir), 'SQL must not reference the temp copy');
+        assert.doesNotMatch(sql, /sqlfdt-remote-/);
+        assert.doesNotMatch(JSON.stringify(state), /sqlfdt-remote-/);
+
+        await ui.handle({ type: 'setPreviewRows', rows: 5 });
+        await settle();
+        assert.equal(snapshot(record).error, null);
+        assert.ok((snapshot(record).preview?.rows.length ?? 0) > 0);
+        assert.ok((snapshot(record).preview?.rows.length ?? 0) <= 5);
+        assert.doesNotMatch(JSON.stringify([...record.preferences.entries()]), /sqlfdt-remote-/);
+
+        await ui.handle({
+            type: 'setStorageUrl',
+            value: 'abfss://filesamples@publicsamples.dfs.core.windows.net/parquet/other.parquet',
+        });
+        await settle();
+        assert.equal(snapshot(record).metadata, null);
+        assert.equal(snapshot(record).preview, null);
+        assert.equal(snapshot(record).remoteSchema?.status, 'not_analyzed');
+        await waitForNoRemoteCopies(record.downloadDir);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('a remote copy is deleted on dispose and when switching to local files', { timeout: 20_000 }, async () => {
+    const record = recorder();
+    const bytes = fs.readFileSync(REMOTE_PARQUET);
+    const { ui } = await remoteController(record, async () => new Response(bytes, { status: 200 }));
+    try {
+        await ui.handle({ type: 'analyzeRemoteFile' });
+        await settle();
+        assert.equal(snapshot(record).remoteSchema?.status, 'analyzed');
+        assert.equal(remoteCopies(record.downloadDir).length, 1);
+        await ui.handle({ type: 'activateLocalSource' });
+        await waitForNoRemoteCopies(record.downloadDir);
+        await ui.handle({ type: 'openAzureBrowser' });
+        await ui.handle({ type: 'setStorageUrl', value: REMOTE_URL });
+        await ui.handle({ type: 'analyzeRemoteFile' });
+        await settle();
+        assert.equal(remoteCopies(record.downloadDir).length, 1);
+    } finally {
+        await ui.dispose();
+    }
+    try {
+        assert.deepEqual(remoteCopies(record.downloadDir), []);
+    } finally {
+        cleanup(record);
+    }
+});
+
+test('remote analysis can be cancelled and reports private storage clearly', { timeout: 20_000 }, async () => {
+    const record = recorder();
+    let respond: 'hang' | 'deny' = 'hang';
+    let started!: () => void;
+    const fetching = new Promise<void>((resolve) => { started = resolve; });
+    const { ui } = await remoteController(record, (_url, init) => {
+        if (respond === 'deny') {
+            return Promise.resolve(new Response('denied', { status: 403 }));
+        }
+        started();
+        return new Promise<Response>((_resolve, reject) => {
+            const fail = () => reject(new DOMException('aborted', 'AbortError'));
+            if (init.signal?.aborted) {
+                fail();
+            }
+            init.signal?.addEventListener('abort', fail);
+        });
+    });
+    try {
+        const running = ui.handle({ type: 'analyzeRemoteFile' });
+        await fetching;
+        assert.equal(snapshot(record).busy, true);
+        assert.match(snapshot(record).progress ?? '', /Downloading all_types\.parquet/);
+        await ui.handle({ type: 'cancel' });
+        await running;
+        await settle();
+        assert.equal(snapshot(record).busy, false);
+        assert.equal(snapshot(record).metadata, null);
+        assert.equal(snapshot(record).error, null);
+        assert.equal(snapshot(record).remoteSchema?.status, 'not_analyzed');
+        await waitForNoRemoteCopies(record.downloadDir);
+
+        respond = 'deny';
+        await ui.handle({ type: 'analyzeRemoteFile' });
+        await settle();
+        assert.equal(snapshot(record).busy, false);
+        assert.equal(snapshot(record).metadata, null);
+        assert.match(snapshot(record).error ?? '', /not publicly readable \(HTTP 403\)/);
+        assert.match(snapshot(record).error ?? '', /download the file and analyze it locally/);
+        await waitForNoRemoteCopies(record.downloadDir);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('changing the location during a remote preview re-read clears busy state', { timeout: 20_000 }, async () => {
+    const record = recorder();
+    const bytes = fs.readFileSync(REMOTE_PARQUET);
+    let hold = false;
+    let release!: () => void;
+    let entered!: () => void;
+    const reading = new Promise<void>((resolve) => { entered = resolve; });
+    class HeldPreviewService extends NativeAnalysisService {
+        override async previewAnalyzed(request: Parameters<NativeAnalysisService['previewAnalyzed']>[0]) {
+            if (hold) {
+                entered();
+                await new Promise<void>((resolve) => { release = resolve; });
+            }
+            return super.previewAnalyzed(request);
+        }
+    }
+    const { ui } = await remoteController(
+        record,
+        async () => new Response(bytes, { status: 200 }),
+        new HeldPreviewService(),
+    );
+    try {
+        await ui.handle({ type: 'analyzeRemoteFile' });
+        await settle();
+        assert.equal(snapshot(record).remoteSchema?.status, 'analyzed');
+        hold = true;
+        const refreshing = ui.handle({ type: 'setPreviewRows', rows: 5 });
+        await reading;
+        assert.equal(snapshot(record).busy, true);
+        await ui.handle({
+            type: 'setStorageUrl',
+            value: 'abfss://filesamples@publicsamples.dfs.core.windows.net/parquet/other.parquet',
+        });
+        assert.equal(snapshot(record).busy, false);
+        release();
+        await refreshing;
+        await settle();
+        assert.equal(snapshot(record).busy, false);
+        assert.equal(snapshot(record).error, null);
+        await waitForNoRemoteCopies(record.downloadDir);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('remote analysis is refused for folders, unsupported formats, and local sources', async () => {
+    const record = recorder();
+    const { ui, urls } = await remoteController(record, async () => assert.fail('No download expected.'));
+    try {
+        await ui.handle({
+            type: 'setStorageUrl',
+            value: 'https://publicsamples.blob.core.windows.net/filesamples/delta/table.delta',
+        });
+        assert.equal(snapshot(record).remoteAnalyzable, false);
+        await ui.handle({ type: 'analyzeRemoteFile' });
+        assert.match(snapshot(record).error ?? '', /Remote analysis needs one Azure/);
+        await ui.handle({ type: 'activateLocalSource' });
+        assert.equal(snapshot(record).remoteAnalyzable, false);
+        await ui.handle({ type: 'analyzeRemoteFile' });
+        assert.deepEqual(urls, []);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});

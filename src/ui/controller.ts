@@ -81,6 +81,15 @@ import { createSerialQueue, redact } from '../util';
 import type { UiHost } from './host';
 import { AzureBrowser } from '../azure/browser';
 import {
+    downloadPublicRemoteFile,
+    remoteFileLocation,
+    removeRemoteCopy,
+    removeRemoteCopySync,
+    sweepStaleRemoteCopies,
+    type RemoteFileCopy,
+} from '../azure/remoteFile';
+import type { PublicStorageFetch } from '../azure/storageClient';
+import {
     DEFAULT_FILE_SETTINGS,
     IMPORT_PROFILES_PREFERENCE,
     MAX_PROFILE_NAME_LENGTH,
@@ -111,6 +120,18 @@ export interface ControllerDeps {
     /** Injected so debounce is deterministic under test. */
     readonly setTimeoutImpl?: (fn: () => void, ms: number) => unknown;
     readonly clearTimeoutImpl?: (handle: unknown) => void;
+    /** Anonymous fetch used only by the explicit "Analyze remote file" action. */
+    readonly remoteFetch?: PublicStorageFetch;
+    /** Parent directory for private remote-copy temp folders (defaults to the OS temp dir). */
+    readonly remoteTempRoot?: string;
+}
+
+/** A downloaded public Azure file that backs the current remote analysis. */
+interface RemoteAnalysisCopy {
+    readonly directory: string;
+    readonly filePath: string;
+    readonly fileName: string;
+    readonly storageUrl: string;
 }
 
 type LocalSourceState = Pick<
@@ -344,6 +365,9 @@ export class UiController {
     /** Benchmark instrumentation: only the first analysis is timed in the log. */
     private firstAnalysisLogged = false;
     private localSourceSnapshot: LocalSourceSnapshot | undefined;
+    private remoteCopy: RemoteAnalysisCopy | undefined;
+    private remoteOperation: { readonly generation: number; readonly abort: AbortController } | undefined;
+    private readonly pendingCleanups = new Set<Promise<void>>();
 
     constructor(
         private readonly host: UiHost,
@@ -434,6 +458,9 @@ export class UiController {
                         ? ''
                         : this.store.state.storageUrl;
                 const clearedStorage = storageUrl !== this.store.state.storageUrl;
+                if (clearedStorage) {
+                    this.discardRemoteCopy();
+                }
                 // Anonymous access belongs to the retained Azure location, not
                 // to the platform, so it survives a platform change with it.
                 const keepPublic =
@@ -475,7 +502,7 @@ export class UiController {
                     };
                     this.store.update({
                         activeTab: request.tab,
-                        ...quickAnalyzePatch(nextState, this.rawMetadata, this.folderMetadata),
+                        ...quickAnalyzePatch(nextState, this.sqlMetadata(), this.folderMetadata),
                     });
                 } else {
                     this.store.update({ activeTab: request.tab });
@@ -546,6 +573,8 @@ export class UiController {
             case 'azureBrowserUseCurrentFolder':
                 this.useCurrentAzureFolder();
                 return;
+            case 'analyzeRemoteFile':
+                return this.analyzeRemoteFile();
             case 'setTableName':
                 this.setObjectName(request.fileId, 'tableName', request.value);
                 return;
@@ -581,6 +610,7 @@ export class UiController {
                 const remoteSchema = this.store.state.remoteSchema;
                 if (
                     !remoteSchema ||
+                    remoteSchema.status === 'analyzed' ||
                     !remoteSchema.formats.includes(request.value)
                 ) {
                     this.store.update({
@@ -604,6 +634,7 @@ export class UiController {
             case 'setStorageUrl': {
                 const value = request.value.trim();
                 if (!value) {
+                    this.discardRemoteCopy();
                     this.store.update({
                         storageUrl: '',
                         azureFolderPreview: null,
@@ -640,6 +671,9 @@ export class UiController {
                     dataSourceType,
                 );
                 const changedSource = location.storageUrl !== this.store.state.storageUrl;
+                if (changedSource) {
+                    this.discardRemoteCopy();
+                }
                 const inferredFileType = sqlSourceFileType(location.storageUrl);
                 const selectableFormats: readonly FileType[] = [
                     'csv',
@@ -845,7 +879,7 @@ export class UiController {
         }
     }
 
-    private defaultTableName(metadata: GeneratorMetadata | null = this.rawMetadata): string {
+    private defaultTableName(metadata: GeneratorMetadata | null = this.sqlMetadata()): string {
         return metadata
             ? this.service.resolveTableName(metadata, null).slice(0, MAX_SETTING_NAME_LENGTH)
             : '';
@@ -973,6 +1007,8 @@ export class UiController {
         this.tokenSource?.cancel();
         this.tokenSource = undefined;
         this.activeAnalysis = undefined;
+        this.remoteOperation?.abort.abort();
+        this.remoteOperation = undefined;
         this.azure?.cancel();
     }
 
@@ -1050,12 +1086,23 @@ export class UiController {
         );
         const fileType = sqlSourceFileType(location.storageUrl) ?? 'unknown';
         azure.close();
+        this.discardRemoteCopy();
+        this.rawMetadata = null;
+        const analyzable = remoteFileLocation(location.storageUrl) !== undefined;
+        const analyzeHint = analyzable
+            ? ' Select Analyze remote file to download a size-limited copy for preview.'
+            : '';
         this.store.update({
             azure: azure.snapshot,
             activeTab: 'credential_setup',
             sourceKind: 'azure',
             storageUrl: location.storageUrl,
             azureFolderPreview: null,
+            metadata: null,
+            preview: null,
+            recommendedSqlTypes: {},
+            limitation: null,
+            lastAnalysisMs: null,
             remoteSchema: {
                 status: fileType === 'unknown' ? 'format_required' : 'not_analyzed',
                 formats: fileType === 'unknown' ? [] : [fileType],
@@ -1069,8 +1116,8 @@ export class UiController {
             error: null,
             notice:
                 selection.access === 'public'
-                    ? 'Public Azure file location selected. SQL runtime access is Public (no credential); remote bytes were not downloaded or analyzed.'
-                    : 'Azure file location selected. Configure SQL credentials for this URL; remote bytes were not downloaded or analyzed.',
+                    ? `Public Azure file location selected. SQL runtime access is Public (no credential); remote bytes were not downloaded or analyzed.${analyzeHint}`
+                    : `Azure file location selected. Configure SQL credentials for this URL; remote bytes were not downloaded or analyzed.${analyzeHint}`,
         });
         this.refreshQuickAnalyze();
         this.generateNow();
@@ -1117,6 +1164,7 @@ export class UiController {
         )].sort();
         const selectedFormat = formats.length === 1 ? formats[0]! : null;
         azure.close();
+        this.discardRemoteCopy();
         this.rawMetadata = null;
         this.folderMetadata = [];
         this.store.setFiles([]);
@@ -1165,6 +1213,206 @@ export class UiController {
         });
         this.refreshQuickAnalyze();
         this.generateNow();
+    }
+
+    /**
+     * Drop the downloaded copy behind a remote analysis (and any download in
+     * flight), clearing everything derived from it. Returns true when there
+     * was something to drop.
+     */
+    private discardRemoteCopy(): boolean {
+        const copy = this.remoteCopy;
+        const running = this.remoteOperation;
+        if (!copy && !running) {
+            return false;
+        }
+        this.remoteCopy = undefined;
+        if (running) {
+            this.cancelAnalysis();
+        } else {
+            // A preview re-read may still hold the copy open; stop it first.
+            this.generation += 1;
+            this.tokenSource?.cancel();
+            this.tokenSource = undefined;
+        }
+        if (copy) {
+            this.trackCleanup(removeRemoteCopy(copy.directory));
+            this.rawMetadata = null;
+        }
+        const busy = running !== undefined || this.store.state.busy;
+        this.store.update({
+            metadata: null,
+            preview: null,
+            statements: null,
+            recommendedSqlTypes: {},
+            limitation: null,
+            lastAnalysisMs: null,
+            ...(busy ? this.idleProgress() : {}),
+        });
+        return true;
+    }
+
+    private trackCleanup(cleanup: Promise<void>): void {
+        this.pendingCleanups.add(cleanup);
+        void cleanup.finally(() => this.pendingCleanups.delete(cleanup));
+    }
+
+    /** Remove the private temp path from a message before it reaches the UI or log. */
+    private scrubRemotePath(message: string, directory: string | undefined, fileName: string): string {
+        return directory ? message.split(directory).join(fileName) : message;
+    }
+
+    /**
+     * Explicit, user-initiated analysis of one public Azure file: download a
+     * size-capped anonymous copy into a private temp directory and analyze it
+     * natively. The generated SQL keeps reading from the storage URL.
+     */
+    private async analyzeRemoteFile(): Promise<void> {
+        const state = this.store.state;
+        const location = state.sourceMode === 'azure' && state.azureFolderPreview === null
+            ? remoteFileLocation(state.storageUrl)
+            : undefined;
+        if (!location) {
+            this.store.update({
+                error:
+                    'Remote analysis needs one Azure CSV, text, JSON, or Parquet file location in a public container. Choose a file in Browse Azure or enter its URL first.',
+            });
+            return;
+        }
+        this.discardRemoteCopy();
+        const { token, generation } = this.begin();
+        const abort = new AbortController();
+        this.remoteOperation = { generation, abort };
+        const storageUrl = state.storageUrl;
+        const current = (): boolean =>
+            this.isCurrent(generation)
+            && this.store.state.sourceMode === 'azure'
+            && this.store.state.storageUrl === storageUrl;
+        const started = this.host.now();
+        let copy: RemoteFileCopy | undefined;
+        this.store.update({
+            busy: true,
+            progress: `Downloading ${location.fileName}…`,
+            error: null,
+            notice: null,
+        });
+        try {
+            this.trackCleanup(sweepStaleRemoteCopies(this.deps.remoteTempRoot));
+            copy = await downloadPublicRemoteFile(location, {
+                fetchImpl: this.deps.remoteFetch,
+                signal: abort.signal,
+                tempRoot: this.deps.remoteTempRoot,
+            });
+            if (!current()) {
+                throw new CancellationError();
+            }
+            this.store.update({ progress: `Analyzing ${location.fileName}…` });
+            const download = copy;
+            let previewRows = this.store.state.previewRows;
+            const result = await this.service.analyzeProgressively({
+                filePath: download.filePath,
+                allowedRoot: download.directory,
+                token: token.token,
+                maxRows: previewRows,
+                onPreview: () => undefined,
+            });
+            let preview = supportsPreview(result.metadata) ? result.preview : null;
+            if (preview && current() && this.store.state.previewRows !== previewRows) {
+                previewRows = this.store.state.previewRows;
+                preview = await this.service.previewAnalyzed({
+                    filePath: download.filePath,
+                    allowedRoot: download.directory,
+                    metadata: result.metadata,
+                    maxRows: previewRows,
+                    token: token.token,
+                });
+            }
+            if (!current()) {
+                throw new CancellationError();
+            }
+            this.remoteCopy = {
+                directory: download.directory,
+                filePath: download.filePath,
+                fileName: location.fileName,
+                storageUrl,
+            };
+            copy = undefined;
+            this.rawMetadata = result.metadata;
+            this.applyMetadata(result.metadata, this.host.now() - started, true, preview);
+            const fileType = result.metadata.file_type;
+            const sizeKb = Math.max(1, Math.round(download.sizeBytes / 1024));
+            this.store.update({
+                ...this.idleProgress(),
+                remoteSchema: {
+                    status: 'analyzed',
+                    formats: [fileType],
+                    selectedFormat: fileType,
+                    message:
+                        'Columns and parser settings come from a downloaded copy of this file. The SQL still reads from the storage URL.',
+                },
+                notice:
+                    `Analyzed a downloaded copy of the public Azure file (${sizeKb.toLocaleString('en-US')} KB). The SQL still reads from the storage URL.`,
+            });
+            this.refreshQuickAnalyze();
+            this.generateNow();
+        } catch (error) {
+            if (error instanceof CancellationError || !this.isCurrent(generation)) {
+                if (this.isCurrent(generation)) {
+                    this.store.update(this.idleProgress());
+                }
+                return;
+            }
+            const message = this.scrubRemotePath(
+                redact(describeError(error)),
+                copy?.directory,
+                location.fileName,
+            );
+            this.host.log(`Remote analysis failed: ${message}`);
+            this.store.update({ ...this.idleProgress(), error: message });
+        } finally {
+            if (copy) {
+                this.trackCleanup(removeRemoteCopy(copy.directory));
+            }
+            if (this.remoteOperation?.generation === generation) {
+                this.remoteOperation = undefined;
+            }
+        }
+    }
+
+    /** Re-read preview rows from the downloaded copy after a row-count change. */
+    private async refreshRemotePreview(copy: RemoteAnalysisCopy): Promise<void> {
+        const metadata = this.rawMetadata;
+        if (!metadata || !supportsPreview(metadata)) {
+            return;
+        }
+        const { token, generation } = this.begin();
+        this.store.update({ busy: true, progress: 'Reading preview rows…' });
+        try {
+            const preview = await this.service.previewAnalyzed({
+                filePath: copy.filePath,
+                allowedRoot: copy.directory,
+                metadata,
+                maxRows: this.store.state.previewRows,
+                token: token.token,
+            });
+            if (!this.isCurrent(generation) || this.remoteCopy !== copy) {
+                return;
+            }
+            this.store.update({
+                preview,
+                ...this.idleProgress(),
+                error: preview.error
+                    ? this.scrubRemotePath(redact(preview.error), copy.directory, copy.fileName)
+                    : null,
+            });
+        } catch (error) {
+            if (error instanceof CancellationError || !this.isCurrent(generation)) {
+                return;
+            }
+            const message = this.scrubRemotePath(redact(describeError(error)), copy.directory, copy.fileName);
+            this.host.log(`Preview refresh failed: ${message}`);
+            this.store.update({ ...this.idleProgress(), error: message });
+        }
     }
 
     /** True when *generation* is still the newest request. */
@@ -1442,6 +1690,7 @@ export class UiController {
     }
 
     private activateLocalSource(): void {
+        this.discardRemoteCopy();
         const azure = this.azure;
         if (azure) {
             azure.disconnect();
@@ -1514,6 +1763,7 @@ export class UiController {
         if (this.store.state.sourceMode === 'azure') {
             return;
         }
+        this.discardRemoteCopy();
         const state = this.store.state;
         this.localSourceSnapshot = {
             files: this.store.snapshotFiles(),
@@ -1695,6 +1945,9 @@ export class UiController {
     }
 
     private async refreshPreview(): Promise<void> {
+        if (this.remoteCopy && this.store.state.sourceMode === 'azure') {
+            return this.refreshRemotePreview(this.remoteCopy);
+        }
         const file = this.store.selected;
         if (file && this.runningAnalysis(file.id)) {
             // The running analysis reads the new row count when it finishes.
@@ -1766,7 +2019,10 @@ export class UiController {
         authoritative = true,
         preview?: PreviewResult | null,
     ): void {
-        const display = metadataForDisplay(metadata, this.host.workspaceFolders());
+        const remote = this.remoteCopy && this.rawMetadata === metadata ? this.remoteCopy : undefined;
+        const display = remote
+            ? { ...metadata, file_path: remote.storageUrl, file_name: remote.fileName }
+            : metadataForDisplay(metadata, this.host.workspaceFolders());
         const state = this.store.state;
         const matched = authoritative
             ? this.matchingSettings(fileSettingsFrom(state), metadata)
@@ -1781,14 +2037,18 @@ export class UiController {
             metadata: display,
             ...(preview !== undefined ? { preview } : {}),
             recommendedSqlTypes: recommendedSqlTypes(metadata),
-            limitation: limitationFor(metadata),
+            limitation: limitationFor(remote ? display : metadata),
             canUndoSettings: !!file && this.store.canUndoSettings(file),
             settingsRevision: state.settingsRevision + (matched.missing.length > 0 ? 1 : 0),
             notice: this.missingColumnsNotice(matched.missing) ?? state.notice,
             authMethod: state.authMethod,
             lastAnalysisMs: authoritative ? Math.max(0, Math.round(elapsedMs)) : null,
             error: metadata.error || preview?.error
-                ? redact(metadata.error || preview?.error || '')
+                ? this.scrubRemotePath(
+                    redact(metadata.error || preview?.error || ''),
+                    remote?.directory,
+                    remote?.fileName ?? '',
+                )
                 : null,
         });
         this.refreshQuickAnalyze();
@@ -1798,10 +2058,30 @@ export class UiController {
     private refreshQuickAnalyze(): void {
         const patch = quickAnalyzePatch(
             this.store.state,
-            this.rawMetadata,
+            this.sqlMetadata(),
             this.folderMetadata,
         );
-        this.store.update(patch);
+        this.store.update({ ...patch, remoteAnalyzable: this.remoteAnalyzable() });
+    }
+
+    /** True when the current Azure location is one file the anonymous download can read. */
+    private remoteAnalyzable(): boolean {
+        const state = this.store.state;
+        return state.sourceMode === 'azure'
+            && state.azureFolderPreview === null
+            && remoteFileLocation(state.storageUrl) !== undefined;
+    }
+
+    /**
+     * Metadata for SQL generation. A remote copy's temp path never reaches SQL:
+     * it is replaced by the blob's own file name, like the unanalyzed template.
+     */
+    private sqlMetadata(): FileMetadata | null {
+        const metadata = this.rawMetadata;
+        const copy = this.remoteCopy;
+        return metadata && copy
+            ? { ...metadata, file_path: copy.fileName, file_name: copy.fileName }
+            : metadata;
     }
 
     /** Schedule a regeneration, collapsing bursts of keystrokes into one. */
@@ -1827,7 +2107,8 @@ export class UiController {
             return;
         }
         const state = this.store.state;
-        if (!this.rawMetadata) {
+        const metadata = this.sqlMetadata();
+        if (!metadata) {
             if (state.remoteSchema?.status === 'format_required') {
                 this.store.update({ statements: null });
                 return;
@@ -1864,7 +2145,7 @@ export class UiController {
                 : undefined;
         const generated = this.service.generateStatements({
             metadata: {
-                ...this.rawMetadata,
+                ...metadata,
                 sql_type_overrides: { ...state.columnOverrides },
             },
             tableName: state.tableName || null,
@@ -1887,19 +2168,19 @@ export class UiController {
                 state.platform,
                 state.dataSourceType,
                 state.storageUrl || null,
-                this.rawMetadata.file_name,
+                metadata.file_name,
             ),
             // Mirror generateStatements, so a format override reaches both.
             metadata: parserOverrides
-                ? { ...this.rawMetadata, parser_overrides: parserOverrides }
-                : this.rawMetadata,
+                ? { ...metadata, parser_overrides: parserOverrides }
+                : metadata,
             storageGoal: state.storageGoal,
         });
         const statements: GeneratedStatements = {
             ...generated,
             credential_setup: markProvisionalSql(state.storageUrl
-                ? this.storageGoalSql(this.rawMetadata, credentialSetup, true)
-                : credentialSetup, this.rawMetadata),
+                ? this.storageGoalSql(metadata, credentialSetup, true)
+                : credentialSetup, metadata),
         };
         this.store.update({ statements });
     }
@@ -1980,7 +2261,9 @@ export class UiController {
             ? [
                   '-- SELECTED REMOTE SOURCE',
                   `-- File: ${state.storageUrl}`,
-                  '-- Schema and parser settings come from the analyzed local file.',
+                  this.remoteCopy
+                      ? '-- Schema and parser settings come from a downloaded copy of this remote file.'
+                      : '-- Schema and parser settings come from the analyzed local file.',
               ].join('\n')
             : [
                   '-- ====================================================================',
@@ -2022,13 +2305,14 @@ export class UiController {
     }
 
     private completeDocument(): string | null {
-        if (!this.rawMetadata) {
+        const metadata = this.sqlMetadata();
+        if (!metadata) {
             return null;
         }
         const state = this.store.state;
         return this.service.generateCompleteDocument({
             metadata: {
-                ...this.rawMetadata,
+                ...metadata,
                 sql_type_overrides: { ...state.columnOverrides },
             },
             tableName: state.tableName || null,
@@ -2409,6 +2693,13 @@ export class UiController {
         this.localSourceSnapshot = undefined;
         this.profiles = [];
         this.azure?.disconnect();
+        const copy = this.remoteCopy;
+        this.remoteCopy = undefined;
+        if (copy) {
+            // Synchronous: the extension host may exit without awaiting dispose.
+            removeRemoteCopySync(copy.directory);
+        }
+        await Promise.all([...this.pendingCleanups]);
     }
 }
 

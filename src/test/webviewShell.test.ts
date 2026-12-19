@@ -142,6 +142,7 @@ test('the shell exposes the whole product workflow, not a launcher', () => {
         'azureBrowserLoadMore',
         'azureBrowserUseSelectedFile',
         'azureBrowserUseCurrentFolder',
+        'analyzeRemoteFile',
     ]) {
         assert.ok(
             html.includes(`data-action="${action}"`) || script.includes(`'${action}'`),
@@ -166,7 +167,8 @@ test('the Azure surface states its read-only browser boundary', () => {
     assert.match(script, /Storage Blob Data Reader/);
     assert.match(script, /Use selected file/);
     assert.match(script, /Use this folder for setup/);
-    assert.match(script, /does not download or analyze its bytes/);
+    assert.match(script, /Selecting it does not download its bytes/);
+    assert.match(script, /Analyze remote file/);
     assert.match(script, /Selected storage location/);
     assert.match(script, /Use this remote location in Storage SQL/);
     assert.match(script, /Search subscriptions/);
@@ -228,7 +230,7 @@ test('Preview is primary and Storage SQL exposes readiness and runtime access', 
     assert.match(html, /Select a file, folder, or URL to begin\./);
     assert.match(
         script,
-        /if \(!state\.selectedFileId\)[\s\S]*Select a file, folder, or URL to begin\.[\s\S]*Preview rows/,
+        /if \(!state\.selectedFileId && !\(state\.sourceMode === 'azure' && state\.metadata\)\)[\s\S]*Select a file, folder, or URL to begin\.[\s\S]*Preview rows/,
     );
     assert.doesNotMatch(html, /Appearance|id="appearance"/);
     assert.doesNotMatch(script, /setPreference|density-compact/);

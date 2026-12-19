@@ -347,14 +347,31 @@ The header shows **Public container · no sign-in**. Host-only selection metadat
 (`url`, `access`) controls handoff: public file/folder selections produce canonical
 ABS URLs and explicitly select Public SQL runtime access, overriding stale managed
 identity settings. The renderer cannot supply this access identity. Storage SQL
-still generates templates when remote schema has not been analyzed; there is no
-remote row or schema preview.
+still generates templates when remote schema has not been analyzed.
 
 Selecting a file creates `abs://container@account.blob.core.windows.net/path`
 for Blob Storage or `abfss://container@account.dfs.core.windows.net/path` for
 HNS/ADLS Gen2 and hands it to Storage SQL. This selects
 the remote SQL source location only; no remote bytes, schema, or preview are
 downloaded.
+
+**Analyze remote file** is the only path that reads remote bytes, and only when
+selected. It is offered for a single CSV, text, JSON, or Parquet location in the
+Azure source (browsed or entered as an `https://`, `abs://`, `abfs(s)://`, or
+`wasb(s)://` URL on a public-cloud Blob or DFS endpoint). The host canonicalizes
+the location to `https://account.blob.core.windows.net/container/path` and
+rejects query strings (including SAS), fragments, credentials, ports, other
+hosts, and folders. It issues one anonymous `GET` (no credentials or cookies,
+redirects refused, 5-minute timeout, cancellable), enforces a 256 MiB limit on
+both `Content-Length` and streamed bytes, and writes the copy to a new private
+`sqlfdt-remote-*` temporary directory. The copy is analyzed natively with that
+directory as the allowed root; Metadata shows the storage URL instead of the
+temporary path, and generated SQL keeps reading from the storage URL. Column
+type and parser overrides are not available for the copy. The directory is
+deleted after a failure, when the storage URL or source changes, when another
+remote analysis starts, and when the panel is disposed. HTTP 401, 403, 404, or
+409 responses report that remote analysis currently supports public containers
+only; private storage must be downloaded and analyzed locally.
 
 The separate Storage SQL URL boundary remains unchanged:
 

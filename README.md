@@ -610,10 +610,18 @@ authentication, then lists visible directories (tenants), subscriptions,
 Blob-capable Storage accounts, containers, virtual folders, and files read-only.
 Opening the browser never silently adopts an existing VS Code session. Selecting
 a supported file places its canonical `abs://` or `abfss://` location into the
-Storage SQL workflow. It does not download or analyze remote
-bytes. No authentication or network request runs during activation or initial
-rendering. Network access begins only after **Connect to Azure** or an explicit
-public-container submission.
+Storage SQL workflow. Selecting it does not download or analyze remote
+bytes. For a CSV, text, JSON, or Parquet file in a container that allows
+anonymous (public) read, **Analyze remote file** explicitly downloads one copy
+(up to 256 MiB, no credentials, redirects refused) into a private temporary
+folder and analyzes it like a local file so Metadata, Schema, and Preview are
+populated; the generated SQL still reads from the storage URL. The copy is
+deleted when you choose another location, switch to Browse local, start another
+remote analysis, or close the panel. Private or authenticated storage is not
+supported by remote analysis yet: download the file and analyze it locally. No
+authentication or network request runs during activation or initial
+rendering. Network access begins only after **Connect to Azure**, an explicit
+public-container submission, or **Analyze remote file**.
 Concurrent Connect actions share one authentication/discovery request. Transient
 ARM failures use bounded retries, and **Refresh** performs a new silent session
 check and metadata lookup for the connected account. Successful Azure metadata

@@ -128,6 +128,7 @@ export type WebviewRequest =
     | (Base & { readonly type: 'azureBrowserLoadMore' })
     | (Base & { readonly type: 'azureBrowserUseSelectedFile' })
     | (Base & { readonly type: 'azureBrowserUseCurrentFolder' })
+    | (Base & { readonly type: 'analyzeRemoteFile' })
     | (Base & {
           readonly type: 'azureBrowserSelectTenant';
           readonly tenantId: string;
@@ -250,11 +251,13 @@ export interface AppStateSnapshot {
         readonly truncated: boolean;
     } | null;
     readonly remoteSchema: {
-        readonly status: 'not_analyzed' | 'format_required';
+        readonly status: 'not_analyzed' | 'format_required' | 'analyzed';
         readonly formats: readonly string[];
         readonly selectedFormat: string | null;
         readonly message: string;
     } | null;
+    /** True when the current Azure location is one public-readable file candidate. */
+    readonly remoteAnalyzable: boolean;
     readonly formatName: string;
     readonly parserOverrides: Readonly<ParserOverrides>;
     readonly sourceKind: SourceKind;
@@ -438,6 +441,7 @@ const BUILDERS: Record<string, Builder> = {
     azureBrowserLoadMore: () => ({ type: 'azureBrowserLoadMore' }),
     azureBrowserUseSelectedFile: () => ({ type: 'azureBrowserUseSelectedFile' }),
     azureBrowserUseCurrentFolder: () => ({ type: 'azureBrowserUseCurrentFolder' }),
+    analyzeRemoteFile: () => ({ type: 'analyzeRemoteFile' }),
     clearColumnOverrides: (source) => fileSettingsAction('clearColumnOverrides', source),
     resetFileSettings: (source) => fileSettingsAction('resetFileSettings', source),
     undoFileSettings: (source) => fileSettingsAction('undoFileSettings', source),
