@@ -212,6 +212,44 @@ export async function removeRemoteCopy(directory: string | undefined): Promise<v
     await fs.promises.rm(directory, { recursive: true, force: true }).catch(() => undefined);
 }
 
+/** Synchronous removal for shutdown, when nothing waits for async cleanup. */
+export function removeRemoteCopySync(directory: string | undefined): void {
+    if (!directory || !path.basename(directory).startsWith(REMOTE_TEMP_PREFIX)) {
+        return;
+    }
+    try {
+        fs.rmSync(directory, { recursive: true, force: true });
+    } catch {
+        // Best effort; stale copies are swept by a later remote analysis.
+    }
+}
+
+/**
+ * Delete copies left behind by sessions that ended abruptly. Only copies
+ * older than a day are touched, so other open windows keep their own.
+ */
+export async function sweepStaleRemoteCopies(
+    tempRoot = os.tmpdir(),
+    maxAgeMs = 24 * 60 * 60 * 1000,
+    now = Date.now(),
+): Promise<void> {
+    let names: string[];
+    try {
+        names = await fs.promises.readdir(tempRoot);
+    } catch {
+        return;
+    }
+    await Promise.all(names
+        .filter((name) => name.startsWith(REMOTE_TEMP_PREFIX))
+        .map(async (name) => {
+            const directory = path.join(tempRoot, name);
+            const stat = await fs.promises.lstat(directory).catch(() => undefined);
+            if (stat?.isDirectory() && now - stat.mtimeMs > maxAgeMs) {
+                await removeRemoteCopy(directory);
+            }
+        }));
+}
+
 /**
  * Download one public blob anonymously into a fresh private temp directory.
  * Redirects are refused, no credentials are sent, and the size is capped.
@@ -302,7 +340,11 @@ export async function downloadPublicRemoteFile(
         if (controller.signal.aborted) {
             throw transferError(undefined, controller, timedOut, options.signal);
         }
-        if (declared !== undefined && declared !== size) {
+        // fetch decodes a stored Content-Encoding, so Content-Length then
+        // counts the encoded bytes rather than the bytes received.
+        const encoding = (response.headers.get('content-encoding') ?? '').trim().toLowerCase();
+        const identity = encoding === '' || encoding === 'identity';
+        if (identity && declared !== undefined && declared !== size) {
             throw new RemoteFileError('transfer', 'The Azure file download ended before all bytes were received.');
         }
         return { directory, filePath, sizeBytes: size, location };

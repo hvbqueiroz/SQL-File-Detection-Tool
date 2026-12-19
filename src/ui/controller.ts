@@ -84,6 +84,8 @@ import {
     downloadPublicRemoteFile,
     remoteFileLocation,
     removeRemoteCopy,
+    removeRemoteCopySync,
+    sweepStaleRemoteCopies,
     type RemoteFileCopy,
 } from '../azure/remoteFile';
 import type { PublicStorageFetch } from '../azure/storageClient';
@@ -1295,6 +1297,7 @@ export class UiController {
             notice: null,
         });
         try {
+            this.trackCleanup(sweepStaleRemoteCopies(this.deps.remoteTempRoot));
             copy = await downloadPublicRemoteFile(location, {
                 fetchImpl: this.deps.remoteFetch,
                 signal: abort.signal,
@@ -2693,7 +2696,8 @@ export class UiController {
         const copy = this.remoteCopy;
         this.remoteCopy = undefined;
         if (copy) {
-            this.trackCleanup(removeRemoteCopy(copy.directory));
+            // Synchronous: the extension host may exit without awaiting dispose.
+            removeRemoteCopySync(copy.directory);
         }
         await Promise.all([...this.pendingCleanups]);
     }

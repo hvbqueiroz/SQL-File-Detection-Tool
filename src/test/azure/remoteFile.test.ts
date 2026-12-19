@@ -11,6 +11,7 @@ import {
     localFileName,
     parseRemoteFileUrl,
     remoteFileLocation,
+    sweepStaleRemoteCopies,
 } from '../../azure/remoteFile';
 import type { PublicStorageFetch } from '../../azure/storageClient';
 import { CancellationError } from '../../native';
@@ -129,6 +130,43 @@ test('downloads stream an anonymous GET into a private temp copy', async () => {
         assert.equal(path.basename(copy.filePath), 'sample.csv');
         assert.equal(path.dirname(copy.filePath), copy.directory);
         assert.equal(fs.readFileSync(copy.filePath, 'utf8'), 'id,name\n1,a\n');
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('stale remote copies older than the age limit are swept', async () => {
+    const root = tempRoot();
+    try {
+        const old = path.join(root, 'sqlfdt-remote-old');
+        const fresh = path.join(root, 'sqlfdt-remote-fresh');
+        const other = path.join(root, 'unrelated');
+        for (const dir of [old, fresh, other]) {
+            fs.mkdirSync(dir);
+        }
+        const now = Date.now();
+        const past = new Date(now - 2 * 24 * 60 * 60 * 1000);
+        fs.utimesSync(old, past, past);
+        fs.utimesSync(other, past, past);
+        await sweepStaleRemoteCopies(root, 24 * 60 * 60 * 1000, now);
+        assert.equal(fs.existsSync(old), false);
+        assert.equal(fs.existsSync(fresh), true);
+        assert.equal(fs.existsSync(other), true);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('a stored Content-Encoding does not trip the received-length check', async () => {
+    const root = tempRoot();
+    try {
+        const fetchImpl: PublicStorageFetch = async () => new Response(streamOf([Buffer.from('id\n1\n2\n')]), {
+            status: 200,
+            headers: { 'content-length': '3', 'content-encoding': 'gzip' },
+        });
+        const location = parseRemoteFileUrl('https://acct01.blob.core.windows.net/raw/sample.csv');
+        const copy = await downloadPublicRemoteFile(location, { fetchImpl, tempRoot: root });
+        assert.equal(fs.readFileSync(copy.filePath, 'utf8'), 'id\n1\n2\n');
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
