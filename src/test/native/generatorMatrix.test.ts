@@ -39,6 +39,9 @@ import {
     mapTypeToSql,
     normalizePlatform,
 } from '../../native/sql/typeMapping';
+import { analyzeFileMetadata } from '../../native/detector';
+import { resolveWithinRoot } from '../../native/paths';
+import { fixturePath, REPO_ROOT } from './parityInvariants';
 import { TARGET_TABLE_MAX_COLUMNS } from '../../native/limits';
 import type { GeneratorMetadata, TargetPlatform } from '../../native/types';
 
@@ -273,6 +276,189 @@ describe('unsupported binary and table formats never fall through to CSV', () =>
 });
 
 describe('audited generated-SQL regressions', () => {
+    it('declares MAX text in Azure SQL Database and SQL Server 2025 Parquet and Delta readers', () => {
+        const parquet: GeneratorMetadata = {
+            ...parquetMetadata(),
+            schema: [['CountryID', 'int32'], ['Bord]er', 'string'], ['Label', 'string']],
+            column_count: 3,
+            sql_type_overrides: { Label: 'NVARCHAR(50)' },
+        };
+        const delta: GeneratorMetadata = {
+            ...parquet,
+            file_type: 'delta',
+            file_name: 'countries',
+            schema: [['CountryID', 'int32'], ['Bord]er', 'str'], ['Label', 'string']],
+        };
+        const projection = [
+            'WITH (',
+            '    [CountryID] INT,',
+            '    [Bord]]er] VARCHAR(MAX),',
+            '    [Label] VARCHAR(MAX)',
+            ')',
+        ].join('\n');
+        const root = 'abs://datasets@acct.blob.core.windows.net/wwi';
+        for (const [platform, metadata, path, reads] of [
+            ['azure_sql_db', parquet, 'sales.parquet', 2],
+            ['azure_sql_db', delta, 'countries/', 1],
+            ['sql_server_2025', parquet, 'sales.parquet', 1],
+            ['sql_server_2025', delta, 'countries/', 1],
+        ] as const) {
+            const options = { storageUrl: `${root}/${path}`, targetPlatform: platform };
+            const sql = generateOpenrowset(metadata, options);
+            assert.equal(sql.split(projection).length - 1, reads, `${platform} ${path}`);
+            assert.equal(
+                sql.includes('-- The WITH clause comes from the analyzed file'),
+                reads === 2,
+                `${platform} ${path} wildcard note`,
+            );
+            assert.ok(sql.includes(`BULK 'wwi/${path}'`), `${platform} ${path}`);
+            assert.doesNotMatch(sql, /COLLATE/);
+            assert.match(sql, /without a UTF-8 collation, characters outside its code page/);
+            const ddl = generateCreateTable(metadata, options);
+            // Destination overrides shape the table, never the file reader.
+            assert.match(executableSql(ddl), /\[Bord\]\]er\] NVARCHAR\(MAX\)/);
+            assert.match(executableSql(ddl), /\[Label\] +NVARCHAR\(50\)/);
+            assert.match(ddl, /-- {5}\[Bord\]\]er\] VARCHAR\(MAX\),/);
+            assert.match(ddl, /-- {5}\[Label\] VARCHAR\(MAX\)\n/);
+            assert.doesNotMatch(generateOpenrowset(metadata, {
+                ...options, targetPlatform: 'sql_server_2022',
+            }), /\bWITH \(/);
+        }
+    });
+
+    it('projects Parquet reader types, not destination types, next to MAX text', () => {
+        const metadata: GeneratorMetadata = {
+            ...parquetMetadata(),
+            schema: [
+                ['note', 'string'],
+                ['ratio', 'float'],
+                ['amount', 'double'],
+                ['price', 'decimal128(20, 5)'],
+                ['local_ts', 'timestamp[us]'],
+                ['utc_ts', 'timestamp[ms, tz=UTC]'],
+                ['spark_ts', 'timestamp[ns]'],
+                ['day', 'date32[day]'],
+                ['big', 'uint64'],
+                ['flag', 'bool'],
+                ['blob', 'large_binary'],
+            ],
+            parquet_physical_types: { spark_ts: 'INT96', local_ts: 'INT64', utc_ts: 'INT64' },
+        };
+        const sql = generateOpenrowset(metadata, {
+            targetPlatform: 'sql_server_2025',
+            storageUrl: STORAGE_URLS.azure_blob,
+        });
+        assert.ok(sql.includes([
+            'WITH (',
+            '    [note] VARCHAR(MAX),',
+            '    [ratio] REAL,',
+            '    [amount] FLOAT,',
+            '    [price] DECIMAL(20,5),',
+            '    [local_ts] DATETIME2(7),',
+            '    [utc_ts] DATETIME2(7),',
+            '    [spark_ts] DATETIME2(7),',
+            '    [day] DATE,',
+            '    [big] DECIMAL(20,0),',
+            '    [flag] BIT,',
+            '    [blob] VARBINARY(MAX)',
+            ')',
+        ].join('\n')), sql);
+        // Delta's decimal spelling, and binary, which Delta never uses for ENUM or JSON.
+        const delta = generateOpenrowset({
+            ...metadata,
+            file_type: 'delta',
+            schema: [['note', 'str'], ['price', 'decimal(20,5)'], ['payload', 'binary']],
+            parquet_physical_types: undefined,
+        }, { targetPlatform: 'azure_sql_db', storageUrl: STORAGE_URLS.azure_blob });
+        assert.ok(delta.includes(
+            '    [note] VARCHAR(MAX),\n    [price] DECIMAL(20,5),\n    [payload] VARBINARY(MAX)\n)',
+        ), delta);
+    });
+
+    it('projects real analyzer output for a Parquet file with decimal and text columns', async () => {
+        const reference = await resolveWithinRoot(
+            fixturePath('data sample/tables/events_iceberg/data/00000-0-demo.parquet'),
+            REPO_ROOT,
+        );
+        const metadata = await analyzeFileMetadata(reference);
+        for (const targetPlatform of ['azure_sql_db', 'sql_server_2025'] as const) {
+            const options = { targetPlatform, storageUrl: STORAGE_URLS.azure_blob };
+            const projection = '    [event_name] VARCHAR(MAX),';
+            assert.ok(generateOpenrowset(metadata, options).includes(
+                `${projection}\n    [event_value] FLOAT,\n    [is_test] BIT,\n`
+                + '    [event_ts] DATETIME2(7),\n    [amount] DECIMAL(12,2)\n)',
+            ), targetPlatform);
+            assert.ok(generateCreateTable(metadata, options).includes(`-- ${projection}`), targetPlatform);
+        }
+    });
+
+    it('uses reader types, not destination overrides, in quick-load without text', () => {
+        const metadata: GeneratorMetadata = {
+            ...parquetMetadata(),
+            schema: [['r', 'float'], ['i', 'int32']],
+            sql_type_overrides: { i: 'NVARCHAR(50)' },
+        };
+        for (const targetPlatform of ['azure_sql_db', 'sql_server_2025'] as const) {
+            const options = { targetPlatform, storageUrl: STORAGE_URLS.azure_blob };
+            const quickLoad = generateCreateTable(metadata, options).split('-- QUICK LOAD')[1] ?? '';
+            assert.match(quickLoad, /-- {5}\[r\] REAL,\n-- {5}\[i\] INT\n/, targetPlatform);
+            assert.doesNotMatch(quickLoad, /NVARCHAR\(50\)|error 16507|UTF-8 collation/, targetPlatform);
+        }
+    });
+
+    it('keeps inference when any column has no known reader type', () => {
+        const base = parquetMetadata();
+        for (const [label, metadata] of [
+            ['missing schema', { ...base, schema: null }],
+            ['nested column', { ...base, schema: [['note', 'string'], ['nested', 'struct<id: int64>']] }],
+            ['INT64 nanoseconds', {
+                ...base,
+                schema: [['note', 'string'], ['ns', 'timestamp[ns]']],
+                parquet_physical_types: { ns: 'INT64' },
+            }],
+            ['fixed-length binary', { ...base, schema: [['note', 'string'], ['id', 'fixed_size_binary[16]']] }],
+            ['decimal over 38', { ...base, schema: [['note', 'string'], ['wide', 'decimal(40,2)']] }],
+            ['Parquet decimal over 38', { ...base, schema: [['note', 'string'], ['wide', 'decimal128(40, 2)']] }],
+            ['Parquet binary, possibly ENUM or JSON', { ...base, schema: [['note', 'string'], ['status', 'binary']] }],
+            ['nested column named like an Object member', {
+                ...base,
+                schema: [['note', 'string'], ['constructor', 'struct<id: int32>']],
+                parquet_physical_types: { note: 'BYTE_ARRAY' },
+            }],
+            ['empty column name', { ...base, schema: [['note', 'string'], ['', 'int32']] }],
+            ['column name over 128 characters', { ...base, schema: [['note', 'string'], ['n'.repeat(129), 'int32']] }],
+            ['unknown Delta type', { ...base, file_type: 'delta', schema: [['note', 'str'], ['v', 'unknown<variant>']] }],
+            ['control character name', { ...base, schema: [['note', 'string'], ['a\tb', 'int32']] }],
+            ['Delta fallback schema', {
+                ...base,
+                file_type: 'delta',
+                schema: [['note', 'string']],
+                schema_inference: 'underlying_parquet_file',
+            }],
+        ] as const satisfies ReadonlyArray<readonly [string, GeneratorMetadata]>) {
+            for (const targetPlatform of ['azure_sql_db', 'sql_server_2025'] as const) {
+                const options = { targetPlatform, storageUrl: STORAGE_URLS.azure_blob };
+                const sql = generateOpenrowset(metadata, options);
+                assert.match(sql, /explicit WITH schema using VARCHAR\(MAX\) to avoid error 16507/, label);
+                assert.doesNotMatch(executableSql(sql), /\bWITH \(/, label);
+                if (metadata.schema) {
+                    const quickLoad = generateCreateTable(metadata, options).split('-- QUICK LOAD')[1] ?? '';
+                    assert.match(quickLoad, /avoid error 16507/, label);
+                    assert.doesNotMatch(quickLoad, /WITH \(/, label);
+                    // A positional SELECT * of a whole Delta table may not fit a one-file schema.
+                    assert.equal(
+                        /SELECT \*/.test(quickLoad),
+                        metadata.schema_inference !== 'underlying_parquet_file',
+                        label,
+                    );
+                    if (metadata.schema_inference === 'underlying_parquet_file') {
+                        assert.match(quickLoad, /Verify the complete Delta schema before loading/, label);
+                    }
+                }
+            }
+        }
+    });
+
     it('does not leave a trailing comma in SQL Server 2019 Blob OPENROWSET', () => {
         const sql = generateOpenrowset(csvMetadata(), {
             targetPlatform: 'sql_server_2019',
@@ -1287,6 +1473,41 @@ describe('storage authentication and object naming', () => {
         assert.ok(!setup.includes('SECRET'));
         assert.ok(!setup.includes('CREDENTIAL = ['));
         assert.match(setup, /CREATE EXTERNAL DATA SOURCE \[TestDS\]/);
+    });
+
+    it('warns about credential-free ADLS pass-through only on Azure SQL Database', () => {
+        const adls = 'adls://datasets@projectdataset.dfs.core.windows.net/countries.parquet';
+        const options = {
+            metadata: parquetMetadata(),
+            targetPlatform: 'azure_sql_db',
+            authMethod: 'public',
+            storageUrl: adls,
+        } as const;
+        for (const storageUrl of [
+            adls,
+            'https://projectdataset.dfs.core.windows.net/datasets/countries.parquet',
+        ]) {
+            const sql = generateCredentialSetup({ ...options, storageUrl });
+            assert.match(sql, /2026-12-27; under investigation/);
+            assert.match(sql, /adls:\/\/ reads are then not anonymous here/);
+            assert.match(sql, /pass-through; reads can fail with error 4860/);
+            assert.match(sql, /public abs:\/\/ Blob endpoint.*Storage Blob Data Reader/);
+            assert.equal(executableSql(sql), [
+                'CREATE EXTERNAL DATA SOURCE [MyDataSource]',
+                'WITH (',
+                "    LOCATION = 'adls://datasets@projectdataset.dfs.core.windows.net'",
+                ');',
+                'GO',
+            ].join('\n'));
+        }
+        for (const sql of [
+            generateCredentialSetup({ ...options, authMethod: 'managed_identity' }),
+            generateCredentialSetup({ ...options, targetPlatform: 'azure_sql_mi' }),
+            generateCredentialSetup({ ...options, targetPlatform: 'sql_server_2025' }),
+            generateCredentialSetup({ ...options, storageUrl: STORAGE_URLS.azure_blob }),
+        ]) {
+            assert.doesNotMatch(sql, /error 4860/);
+        }
     });
 
     it('propagates every object name override', () => {

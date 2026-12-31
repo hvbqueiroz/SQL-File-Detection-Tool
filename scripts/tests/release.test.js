@@ -168,8 +168,48 @@ test('missing version or stale public description exhausts bounded checks and fa
         let lookups = 0;
         await assert.rejects(verifyGallery(item.manifest, {
             lookup: async () => { lookups++; return null; },
-        }, { attempts: 3, delay: 0 }), /not visible/);
-        assert.equal(lookups, 3);
+        }, { attempts: 41, delay: 0 }), { name: 'AssertionError' });
+        assert.equal(lookups, 0);
+
+        // Gallery validation took 4-7 minutes for 1.1.25/1.1.26; the default window covers 10.
+        let clock = 0;
+        const waits = [];
+        await assert.rejects(verifyGallery(item.manifest, {
+            lookup: async () => { lookups++; return null; },
+        }, { now: () => clock, wait: async (ms) => { waits.push(ms); clock += ms; } }), /not visible/);
+        assert.equal(lookups, 40);
+        assert.equal(waits.reduce((total, ms) => total + ms, 0), 39 * 15_000);
+
+        // Slow lookups spend the same 10-minute budget, and none starts after it.
+        lookups = 0;
+        clock = 0;
+        const starts = [];
+        await assert.rejects(verifyGallery(item.manifest, {
+            lookup: async () => { lookups++; starts.push(clock); clock += 15_000; return null; },
+        }, { now: () => clock, wait: async (ms) => { clock += ms; } }), /not visible/);
+        assert.equal(lookups, 20);
+        assert.ok(starts.every((at) => at < 10 * 60_000), `a lookup started at ${Math.max(...starts)} ms`);
+        assert.ok(clock <= 10 * 60_000, `verification ran ${clock} ms`);
+        // A lookup failing on the last permitted attempt is reported as unavailable, not absent.
+        clock = 0;
+        await assert.rejects(verifyGallery(item.manifest, {
+            lookup: async () => { clock += 15_000; throw new Error('timeout'); },
+        }, { now: () => clock, wait: async (ms) => { clock += ms; } }), /unavailable/);
+        // An overshooting sleep starts no further lookup.
+        lookups = 0;
+        clock = 0;
+        await assert.rejects(verifyGallery(item.manifest, {
+            lookup: async () => { lookups++; return null; },
+        }, { now: () => clock, wait: async () => { clock += 11 * 60_000; } }), /not visible/);
+        assert.equal(lookups, 1);
+        // Metadata that arrives after the deadline starts no download.
+        clock = 0;
+        let downloads = 0;
+        await assert.rejects(verifyGallery(item.manifest, {
+            lookup: async () => { clock += 10 * 60_000; return { versions: [{ version: MANIFEST.version }] }; },
+            download: async () => { downloads++; return item.bytes; },
+        }, { now: () => clock, wait: async (ms) => { clock += ms; } }), /download not confirmed/);
+        assert.equal(downloads, 0);
         await assert.rejects(verifyGallery(item.manifest, {
             lookup: async () => ({ versions: [{ version: MANIFEST.version }], shortDescription: 'stale' }),
             download: async () => item.bytes,

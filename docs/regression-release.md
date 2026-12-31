@@ -202,7 +202,11 @@ credential fallback. Pushes and PRs cannot trigger publishing.
 
 The public Gallery is inspected before upload. An existing matching version is
 verified, not republished; mismatched bytes fail. After an uncertain upload the
-workflow retries **only read-only Gallery checks**, not publication. It requires
+workflow retries **only read-only Gallery checks**, not publication. Those checks
+poll every 15 seconds for up to 10 minutes, because Marketplace validation has
+taken 4-7 minutes to make a new version visible. Slow requests count against the
+same budget: no check or download starts at or after the deadline, even when a
+sleep overshoots, and each request has its own timeout. It requires
 the version, corrected short description, and every inner extension file
 (including packaged README and manifest) to match. A signing/repacking difference
 in the outer archive is acceptable only with identical inner files.

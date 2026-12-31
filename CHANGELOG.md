@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+## [1.1.27] - 2026-12-30
+
+### Fixed
+
+- Parquet and Delta `OPENROWSET` reads on SQL Server 2025 and Azure SQL
+  Database declare text columns as `VARCHAR(MAX)`. The reader otherwise infers
+  `varchar(8000)` and fails with error 16507 on longer values (confirmed on both
+  platforms with Project Dataset's Wide World Importers countries, 448,816
+  bytes). Other columns get the type the reader returns. When a column has no
+  verified reader type, the query keeps type inference and says how to add a
+  `WITH` clause. The generated SQL notes that without a UTF-8 database collation
+  non-Latin characters may be converted incorrectly. The commented quick-load
+  under `CREATE TABLE` uses the same reader types, and omits its `INSERT` when a
+  Delta schema came from one data file.
+- The Parquet analyzer reads integer annotations as decoded by hyparquet, treats
+  legacy top-level `repeated` fields as lists, falls back to the footer type for
+  Arrow types it cannot decode, and reports the timestamp unit a file actually
+  stores (pandas `timestamp[ns]` written as microseconds). Unknown Delta types
+  are no longer reported as text.
+- Release verification polls the Marketplace for up to 10 minutes (it gave up
+  after 3 minutes while 1.1.25 and 1.1.26 took 4-7 minutes to appear), and no
+  check starts after that deadline.
+
+### Changed
+
+- Provisional: on Azure SQL Database, a credential-free `adls://` data source
+  for a public container gets a comment that reads can fail with error 4860
+  (Entra pass-through, observed 2026-12-27, under investigation) and suggests
+  the public `abs://` endpoint or Storage Blob Data Reader. The generated SQL
+  is unchanged.
+
+### Review
+
+- Reviewed in seven rounds by three models (Claude Opus, GPT, Grok). Every
+  valid finding was fixed; rounds 4-7 found 4, 1, 1 and 1 valid findings. The
+  last round was not clean, and the release went ahead by owner decision.
+
 ## [1.1.26] - 2026-12-19
 
 ### Added

@@ -58,6 +58,7 @@ import {
     sqlComment,
     sqlSourceFileType,
     type StatementKind,
+    usesColumnarTextProjection,
 } from '../native';
 import {
     AppStateStore,
@@ -2230,8 +2231,12 @@ export class UiController {
         schemaAnalyzed = false,
     ): string {
         const state = this.store.state;
+        const columnarTemplate = !schemaAnalyzed
+            && state.storageGoal === 'openrowset'
+            && usesColumnarTextProjection(state.platform, metadata.file_type);
         const configuredMetadata: GeneratorMetadata = {
             ...metadata,
+            ...(columnarTemplate ? { schema: null } : {}),
             sql_type_overrides: { ...state.columnOverrides },
             parser_overrides: { ...state.parserOverrides },
         };
@@ -2268,13 +2273,19 @@ export class UiController {
             : [
                   '-- ====================================================================',
                   '-- TEMPLATE ONLY - REMOTE SCHEMA NOT ANALYZED',
-                  '-- DO NOT EXECUTE UNTIL THE PLACEHOLDER SCHEMA IS REPLACED',
+                  columnarTemplate
+                      ? '-- THE READ BELOW USES TYPE INFERENCE: ADD A WITH CLAUSE BEFORE READING LONG TEXT'
+                      : '-- DO NOT EXECUTE UNTIL THE PLACEHOLDER SCHEMA IS REPLACED',
                   '-- ====================================================================',
                   '-- SELECTED REMOTE SOURCE',
                   `-- ${isFolder ? 'Folder' : 'File'}: ${state.storageUrl}`,
                   '-- File contents were not downloaded or inspected.',
-                  '-- Replace [replace_with_actual_column] with the real column definitions',
-                  '-- and confirm delimiter, header, encoding, and format settings.',
+                  ...(columnarTemplate
+                      ? ['-- Supply the real column definitions in a WITH clause and confirm the file format.']
+                      : [
+                            '-- Replace [replace_with_actual_column] with the real column definitions',
+                            '-- and confirm delimiter, header, encoding, and format settings.',
+                        ]),
               ].join('\n');
 
         let operation: string;

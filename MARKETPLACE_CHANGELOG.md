@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 1.1.27
+
+### Fixed
+
+- Parquet and Delta queries for SQL Server 2025 and Azure SQL Database read
+  text as `VARCHAR(MAX)`, so values over 8,000 bytes no longer fail with error
+  16507.
+- More accurate Parquet types for integer annotations, legacy repeated fields,
+  and timestamps stored at a different unit than the Arrow schema.
+
+### Changed
+
+- Azure SQL Database scripts for a public `adls://` container warn that reads
+  can fail with error 4860 and suggest the `abs://` endpoint (provisional).
+
 ## 1.1.26
 
 ### Added

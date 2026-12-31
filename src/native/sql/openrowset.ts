@@ -32,6 +32,11 @@ import {
     storageUrlSupportedByPlatform,
 } from './storage';
 import {
+    columnarTextWithSchema,
+    COLUMNAR_TEXT_COLLATION_NOTE,
+    COLUMNAR_WILDCARD_SCHEMA_NOTE,
+    COLUMNAR_TEXT_PROJECTION_GUIDANCE,
+    usesColumnarTextProjection,
     csvReaderOptions,
     generateColumnDefinitions,
     generateOpenjsonColumns,
@@ -46,6 +51,25 @@ import {
     targetTableColumnLimitGuidance,
     type GeneratorMetadata,
 } from './generatorHelpers';
+
+/** Lines that close a Parquet/Delta OPENROWSET call, plus any long-text guidance. */
+function columnarReaderTail(
+    metadata: GeneratorMetadata,
+    targetPlatform: TargetPlatform,
+    fileType: string,
+): { guidance: string[]; tail: string[] } {
+    const projection = usesColumnarTextProjection(targetPlatform, fileType)
+        ? columnarTextWithSchema(metadata)
+        : [];
+    return {
+        guidance: projection === null
+            ? [COLUMNAR_TEXT_PROJECTION_GUIDANCE, '']
+            : projection.length
+                ? [...COLUMNAR_TEXT_COLLATION_NOTE, '']
+                : [],
+        tail: projection?.length ? [')', ...projection, 'AS [result];'] : [') AS [result];'],
+    };
+}
 
 /** Options accepted by {@link generateOpenrowset}. */
 export interface OpenrowsetOptions {
@@ -520,6 +544,9 @@ function openrowsetAzure(
         '',
     );
 
+    const { guidance, tail: columnarResult } = columnarReaderTail(metadata, targetPlatform, fileType);
+    lines.push(...guidance);
+
     if (fileType === 'delta') {
         if (targetPlatform === 'azure_sql_mi') {
             lines.push(
@@ -537,7 +564,7 @@ function openrowsetAzure(
             `    BULK '${quoteLiteral(deltaTableFolder(relativePath))}',`,
             `    DATA_SOURCE = '${sourceName}',`,
             "    FORMAT = 'DELTA'",
-            ') AS [result];',
+            ...columnarResult,
         );
         return lines.join('\n');
     }
@@ -550,15 +577,16 @@ function openrowsetAzure(
             `    BULK '${bulkPath}',`,
             `    DATA_SOURCE = '${sourceName}',`,
             "    FORMAT = 'PARQUET'",
-            ') AS [result];',
+            ...columnarResult,
             '',
             '-- ---- Wildcard folder scan --------------------------------------------',
+            ...(columnarResult.length > 1 ? COLUMNAR_WILDCARD_SCHEMA_NOTE : []),
             'SELECT *',
             'FROM OPENROWSET(',
             `    BULK '${quoteLiteral(folderOf(relativePath))}*.parquet',`,
             `    DATA_SOURCE = '${sourceName}',`,
             "    FORMAT = 'PARQUET'",
-            ') AS [result];',
+            ...columnarResult,
         );
         return lines.join('\n');
     }
@@ -744,13 +772,15 @@ function openrowsetSqlServerObjectStorage(
             fileType === 'delta'
                 ? quoteLiteral(deltaTableFolder(relativePath))
                 : bulkPath;
+        const { guidance, tail } = columnarReaderTail(metadata, targetPlatform, fileType);
         lines.push(
+            ...guidance,
             'SELECT TOP (100) *',
             'FROM OPENROWSET(',
             `    BULK '${pathLiteral}',`,
             `    DATA_SOURCE = '${sourceName}',`,
             `    FORMAT = '${formatKeyword}'`,
-            ') AS [result];',
+            ...tail,
         );
         return lines.join('\n');
     }

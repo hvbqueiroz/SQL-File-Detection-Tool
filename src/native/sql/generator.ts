@@ -93,6 +93,10 @@ import {
     masterKeyLines,
     notSupportedMessage,
     openrowsetWithSchema,
+    columnarReaderWithSchema,
+    COLUMNAR_TEXT_COLLATION_NOTE,
+    COLUMNAR_TEXT_PROJECTION_GUIDANCE,
+    usesColumnarTextProjection,
     columnNameList,
     formatSampleRows,
     resolveAuthMethod,
@@ -298,13 +302,30 @@ function quickLoadOpenrowset(
     bulkPath: string,
     dataSource: string,
     fileType: string,
+    targetPlatform: TargetPlatform,
 ): string[] {
     const options =
         fileType === 'csv' || fileType === 'text'
             ? csvReaderOptions(metadata)
             : [`    FORMAT          = '${formatKeyword(fileType)}'`];
-    const schema = openrowsetWithSchema(metadata);
+    const projection = usesColumnarTextProjection(targetPlatform, fileType)
+        ? columnarReaderWithSchema(metadata)
+        : { lines: openrowsetWithSchema(metadata), hasText: false };
+    const schema = projection?.lines ?? [];
+    if (projection === null && metadata.schema_inference === 'underlying_parquet_file') {
+        // One data file's schema can omit Delta partition or evolved columns, so
+        // a positional SELECT * of the whole table would not fit this table.
+        return [
+            COLUMNAR_TEXT_PROJECTION_GUIDANCE,
+            '-- This schema came from one Delta data file and may omit partition or evolved columns.',
+            '-- Verify the complete Delta schema before loading with INSERT ... SELECT FROM OPENROWSET.',
+        ];
+    }
+    const notes = projection === null
+        ? [COLUMNAR_TEXT_PROJECTION_GUIDANCE]
+        : projection.hasText ? COLUMNAR_TEXT_COLLATION_NOTE : [];
     return [
+        ...notes,
         `-- INSERT INTO [${sqlComment(schemaName)}].[${sqlComment(tableName)}]`,
         '-- SELECT *',
         '-- FROM OPENROWSET(',
@@ -371,6 +392,7 @@ function createTableQuickLoad(
                     bulkPath,
                     dataSource,
                     fileType,
+                    targetPlatform,
                 ),
             ]);
         }
@@ -411,6 +433,7 @@ function createTableQuickLoad(
                 bulkPath,
                 dataSource,
                 fileType,
+                targetPlatform,
             ),
         ]);
     }
@@ -444,6 +467,7 @@ function createTableQuickLoad(
             bulkPath,
             dataSource,
             fileType,
+            targetPlatform,
         ),
     ]);
 }
@@ -1533,7 +1557,20 @@ export function generateCredentialSetup(options: CredentialSetupOptions = {}): s
         return lines.join('\n');
     }
 
-    lines.push(...credentialDdl(credIdent, authMethod, '2.'));
+    if (
+        targetPlatform === 'azure_sql_db' &&
+        authMethod === 'public' &&
+        sourceLocation.startsWith('adls://')
+    ) {
+        lines.push(
+            '-- 2. Azure SQL Database ADLS without a credential (observed 2026-12-27; under investigation):',
+            '-- Step 1 creates no credential, but adls:// reads are then not anonymous here: an Entra sign-in',
+            '-- uses pass-through; reads can fail with error 4860 even on public containers.',
+            '-- Use the public abs:// Blob endpoint for anonymous reads, or grant the signed-in user Storage Blob Data Reader for ADLS.',
+        );
+    } else {
+        lines.push(...credentialDdl(credIdent, authMethod, '2.'));
+    }
     lines.push('', '-- 3. External Data Source (data virtualization)');
     if (AZURE_SQL_PLATFORMS.has(targetPlatform)) {
         lines.push(
