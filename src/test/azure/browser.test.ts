@@ -1271,22 +1271,23 @@ test('using an Azure file hands its canonical URL to existing Credential Setup',
         assert.match(bulkSql, /FROM 'Holiday\.csv'/);
         assert.match(store.state.notice ?? '', /were not downloaded or analyzed/);
 
-        await controller.handle({ type: 'openAzureBrowser' });
-        assert.equal(store.state.azure.open, true);
-        await controller.handle({ type: 'activateLocalSource' });
+        await controller.handle({ type: 'setStorageUrl', value: '' });
         assert.equal(store.state.azure.open, false);
         assert.equal(store.state.azure.phase, 'closed');
         assert.equal(store.state.azure.identity, null);
         assert.equal(store.state.sourceKind, 'local');
         assert.equal(store.state.sourceMode, 'local');
         assert.equal(store.state.storageUrl, '');
-        assert.equal(store.state.activeTab, 'preview');
+        assert.equal(store.state.activeTab, 'credential_setup');
         assert.equal(localPickerCalls, 0);
         assert.deepEqual(
             (store.state.files as readonly { id: string }[]).map((file) => file.id),
             retainedIds,
         );
         assert.deepEqual(store.state.metadata, retainedMetadata);
+        assert.equal(store.state.sourceLabel, retainedLocation);
+        await controller.handle({ type: 'setStorageUrl', value: 'abs://data@lake001.blob.core.windows.net/' });
+        assert.equal(store.state.sourceMode, 'local');
         assert.equal(store.state.sourceLabel, retainedLocation);
 
         await controller.handle({ type: 'openLocalDialog' });

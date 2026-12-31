@@ -240,6 +240,7 @@ export interface AppStateSnapshot {
     readonly sqlDocumentation: Readonly<Partial<Record<StatementKind, AppStateSnapshot['quickAnalyze']['documentation']>>>;
     readonly locationTitle: string | null;
     readonly hasWorkspaceFolder: boolean;
+    readonly hasRetainedLocalSource: boolean;
     readonly metadata: FileMetadata | null;
     readonly preview: PreviewResult | null;
     readonly statements: Readonly<Record<string, string>> | null;

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## [1.1.29] - 2026-12-30
+## [1.1.30] - 2026-12-30
 
 ### Changed
 
@@ -11,7 +11,8 @@
   opened local directory, or the first workspace folder.
 - The Preview start screen offers both local pickers, a workspace shortcut,
   and Azure options under **More sources**. Once loaded, the header shows the
-  selected source and offers one **Change** menu.
+  selected source and offers one **Change** menu, including a shortcut to
+  restore an already opened local source.
 - Simplified Azure browsing with **Signed in** and **Public container** modes,
   a **Back** button, and one account menu for Refresh and Disconnect.
 - Replaced the banner and individual statement tabs with a compact themed

@@ -96,6 +96,7 @@ function initialSnapshot(options: AppStateOptions): AppStateSnapshot {
         sqlDocumentation: {},
         locationTitle: null,
         hasWorkspaceFolder: Boolean(options.workspaceFolders?.length),
+        hasRetainedLocalSource: false,
         metadata: null,
         preview: null,
         statements: null,

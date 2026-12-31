@@ -386,11 +386,11 @@ async function smoke(options) {
                     const result = await command('probe');
                     return result.snapshots > previousSnapshots && matches(result.snapshot, typed);
                 }, bounded);
-                assert.equal(await control.inputValue(), typed, 'Host normalization must not replace the active draft');
-                assert.equal(await control.isVisible(), true, 'A settings update must not collapse the active controls');
-                assert.equal(await control.evaluate((input) => input.ownerDocument.activeElement === input), true);
-                assert.deepEqual(await control.evaluate((input) => [input.selectionStart, input.selectionEnd]),
-                    [typed.length, typed.length], 'Intermediate host snapshots must preserve the typing caret');
+                await waitFor('the active setting and caret to survive the host render', () =>
+                    control.evaluate((input, expected) =>
+                        input.ownerDocument.activeElement === input && input.value === expected &&
+                        input.selectionStart === expected.length && input.selectionEnd === expected.length, typed),
+                bounded);
             }
         };
         const parserAndSpacedName = async (ui, schemaName) => {
@@ -491,7 +491,33 @@ async function smoke(options) {
         assert.equal(await ui.getByText('About this statement', { exact: true }).count(), 1);
         assert.equal(await ui.locator('.sql-about').evaluate((details) => details.open), false);
         assert.ok(await ui.locator('.sql-token-keyword').count() > 0);
-        assert.equal(await ui.getByLabel('Data source name', { exact: true }).getAttribute('placeholder'), 'MyDataSource');
+        const sqlSourceName = ui.getByLabel('Data source name', { exact: true });
+        assert.equal(await sqlSourceName.getAttribute('placeholder'), 'MyDataSource');
+        await ui.locator('select[data-edit="sqlKind"]').selectOption('openrowset');
+        await settled((state) => state.activeTab === 'openrowset');
+        await sqlSourceName.fill('SmokeDataSource');
+        const originalSourceField = await sqlSourceName.elementHandle();
+        await ui.locator('#platform').evaluate((select) => select.dispatchEvent(new Event('change', { bubbles: true })));
+        await waitFor('host state to replace the focused SQL source field', () =>
+            originalSourceField.evaluate((input) => !input.isConnected), bounded);
+        assert.equal(await sqlSourceName.inputValue(), 'SmokeDataSource');
+        await sqlSourceName.press('Tab');
+        await waitFor('the SQL source draft to commit after the host update', async () =>
+            (await ui.locator('.sql code').innerText()).includes("'SmokeDataSource'"), bounded);
+        await sqlSourceName.fill('');
+        await sqlSourceName.press('Enter');
+        await waitFor('default SQL to return when the field is cleared', async () =>
+            !(await ui.locator('.sql code').innerText()).includes("'SmokeDataSource'"), bounded);
+        const sqlSourceUrl = ui.getByLabel('Storage location', { exact: true });
+        const invalidUrl = 'abs://data@demoaccount.blob.core.windows.net/?example=invalid';
+        await sqlSourceUrl.fill(invalidUrl);
+        await sqlSourceUrl.press('Enter');
+        await ui.getByText('Enter a storage location without a query string or fragment.').waitFor();
+        assert.equal(await sqlSourceUrl.inputValue(), invalidUrl);
+        assert.ok(!(await ui.locator('.sql code').innerText()).includes(invalidUrl));
+        await sqlSourceUrl.fill('');
+        await sqlSourceUrl.press('Enter');
+        await tab(ui, 'create_table');
         await revealNamingControls(ui);
         const tableName = ui.locator('[data-edit="tableName"]');
         await tableName.focus();

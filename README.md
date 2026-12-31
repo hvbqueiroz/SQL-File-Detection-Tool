@@ -23,8 +23,7 @@ unless another platform is selected explicitly.
 Open the Activity Bar icon, select a supported file or folder, and Preview opens
 automatically. Choose a statement in the **SQL** tab. In **Storage setup**,
 paste an `abs://`, `adls://`, or `abfss://` URL and the connector is detected
-automatically. The GIF uses the shipped renderer and can be regenerated with
-`npm run capture:gif`.
+automatically. The screenshots use the shipped renderer.
 
 ## Names and compatibility
 
@@ -588,8 +587,8 @@ Commands and context actions:
 Selecting the **SQL File Detection Tool** container opens the complete interface
 in an editor tab and closes the temporary sidebar. **Preview** is the first and
 default tab, with a persistent source/file navigator and real rows from the
-selected file. Metadata, Schema, focused loading-statement tabs, the guided
-credential/data-source setup, and known storage URLs remain available. Set
+selected file. **Schema** contains file details, **SQL** groups the available
+statements, and **Storage setup** guides credential and data-source setup. Set
 `sqlFileDetectionTool.defaultView` to `sidebar` to keep the interface in the
 Activity Bar instead. There is no loading state to wait through and nothing to install; see
 [Startup and analysis cost](#startup-and-analysis-cost) for the measurements.
@@ -598,7 +597,8 @@ Choose **Open folder…** to scan a folder or **Open files…** to select one or
 more data files. The pickers start at the last local directory you opened, or
 the first workspace folder on first use. The start screen also offers
 **Use workspace folder** when available and **More sources** for Azure and public
-container URLs. Once a source is loaded, use **Change** to see all source options.
+container URLs. Once a source is loaded, use **Change** to see all source options,
+including **Return to local source** if you previously opened local data.
 Opening the menu or backing out of Azure browsing leaves the current source
 in place. **Source** shows the opened folder, file selection, or Azure location,
 not the file you're previewing; hover over the name or expand **Show full paths**
@@ -648,7 +648,8 @@ not-found locations, throttling, and timeouts. Error text never includes raw
 service bodies, request URLs, headers, or secrets.
 
 **Public container** is the explicit no-sign-in mode in the Azure browser. You
-can also open it directly from the source menu. Enter a known `https://account.blob.core.windows.net/container`
+can also open it directly from the source menu or use **Change container** in
+the account menu. Enter a known `https://account.blob.core.windows.net/container`
 or `abs://container@account.blob.core.windows.net/` location and an optional
 folder prefix. Canonical Azure public-cloud DNS-zone Blob hosts and the reserved
 `$root`/`$web` containers are supported. Listing requires **Container-level**
@@ -706,7 +707,9 @@ The **SQL** tab groups the available statements under a single selector.
 Expand **About this statement** to read the leading comments; **Copy** and
 **Open in editor** always include them. Optionally enter a data source name
 and a storage URL without a query string or fragment. These values apply to
-the statements in **SQL** and are remembered for the current workspace.
+the statements in **SQL** and **Export all SQL**, and are remembered for the
+current workspace. When exporting several files, use a shared folder or
+container URL to preserve each file's relative path.
 Leave them blank to use the usual placeholders or the active source settings.
 
 The **Storage setup** tab accepts an `abs://`, `adls://`, or `abfss://`

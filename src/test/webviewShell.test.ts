@@ -275,10 +275,11 @@ test('Preview is primary and Storage SQL exposes readiness and runtime access', 
     assert.match(toolbar, /Source: <span id="source-label"/);
     assert.match(toolbar, /id="change-source"[\s\S]*>Change<[\s\S]*Target platform[\s\S]*Export all SQL/);
     assert.deepEqual([...toolbar.matchAll(/data-action="([^"]+)"/g)].map((match) => match[1]), [
-        'openFolderDialog', 'openFilesDialog', 'useWorkspaceFolder', 'openAzureBrowser',
+        'activateLocalSource', 'openFolderDialog', 'openFilesDialog', 'useWorkspaceFolder', 'openAzureBrowser',
         'openPublicSource', 'exportAllSql', 'openInEditor',
     ]);
-    assert.doesNotMatch(toolbar, /role="tab"|activateLocalSource/);
+    assert.match(toolbar, /id="return-to-local"[^>]+hidden/);
+    assert.doesNotMatch(toolbar, /role="tab"/);
     assert.doesNotMatch(toolbar, /Storage SQL|default target|Generate T-SQL/);
     assert.doesNotMatch(toolbar, /Current file|analyzeCurrentFile/);
     assert.doesNotMatch(html, /openLocalDialog|analyzeCurrentFile/);

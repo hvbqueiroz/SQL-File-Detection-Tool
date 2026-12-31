@@ -105,6 +105,8 @@
     let azureReturnFocus = null;
     let azureEntryFocus = null;
     let azureView = null;
+    let renderingPanel = false;
+    const submittedSqlSource = new Map();
     let publicContainerFormOpen = false;
     let publicContainerUrlDraft = '';
     let publicContainerPrefixDraft = '';
@@ -306,6 +308,15 @@
 
     function editable(key, fallback) {
         return pendingEdits.has(key) ? pendingEdits.get(key) : fallback;
+    }
+
+    function commitSqlSourceEdit(edit) {
+        if (pendingEdits.has(edit)) {
+            const value = pendingEdits.get(edit);
+            pendingEdits.delete(edit);
+            submittedSqlSource.set(edit, value);
+            post({ type: 'setSqlSource', field: edit.slice(4), value: value });
+        }
     }
 
     function captureFocus() {
@@ -605,7 +616,9 @@
             const refresh = actionButton('Refresh', 'azureBrowserRefresh', 'btn');
             refresh.disabled = azure.phase === 'loading';
             actions.appendChild(refresh);
-            if (!publicMode) {
+            if (publicMode) {
+                actions.appendChild(actionButton('Change container', 'editPublicContainer', 'btn'));
+            } else {
                 actions.appendChild(actionButton('Connect to Azure', 'azureBrowserConnect', 'btn'));
             }
             actions.appendChild(actionButton('Disconnect', 'azureBrowserDisconnect', 'btn'));
@@ -1019,7 +1032,7 @@
         const list = byId('file-list');
         const scrollTop = list.scrollTop;
         clear(list);
-        const azureSource = state.sourceKind === 'azure';
+        const azureSource = state.sourceMode === 'azure';
         const location = azureSource
             ? state.storageUrl && (state.locationLabel || state.storageUrl)
             : state.locationLabel || state.sourceLabel;
@@ -1764,10 +1777,12 @@
             { key: 'url', label: 'Storage location', placeholder: 'abs://container@account.blob.core.windows.net' },
         ]) {
             const edit = 'sql-' + field.key;
-            const label = textControl(field.label, edit, source[field.key], field.placeholder);
-            const input = label.querySelector('input');
-            input.maxLength = 2048;
             const error = source[field.key + 'Error'];
+            const value = error ? submittedSqlSource.get(edit) ?? '' : source[field.key];
+            const label = textControl(field.label, edit, value, field.placeholder);
+            const input = label.querySelector('input');
+            input.setAttribute('aria-label', field.label);
+            input.maxLength = 2048;
             if (error) {
                 const message = element('span', 'error', error);
                 message.id = edit + '-error';
@@ -2301,6 +2316,7 @@
         byId('local-start').hidden = !showLocalStart;
         byId('start-workspace-folder').hidden = !state.hasWorkspaceFolder;
         byId('change-source').hidden = showLocalStart;
+        byId('return-to-local').hidden = !state.hasRetainedLocalSource;
         byId('change-workspace-folder').hidden = !state.hasWorkspaceFolder;
         byId('panel').setAttribute('aria-labelledby', 'tab-' + tab);
         const parser = panel.querySelector('.parser-settings');
@@ -2358,7 +2374,12 @@
         renderAzureBrowser();
         renderFiles();
         renderTabs();
-        renderPanel();
+        renderingPanel = true;
+        try {
+            renderPanel();
+        } finally {
+            renderingPanel = false;
+        }
         restoreFocus(focus);
         if (state.azure.open && !wasAzureOpen) {
             (byId(azureEntryFocus) || byId('azure-back')).focus({ preventScroll: true });
@@ -2387,6 +2408,14 @@
         rerenderAzureBrowser();
         byId('azure-mode-' + mode).focus({ preventScroll: true });
     }
+
+    document.addEventListener('mousedown', function (event) {
+        if (event.button === 0 && event.target instanceof Element
+            && event.target.closest('[data-sql-action], [data-action="exportAllSql"]')
+            && document.activeElement?.matches('[data-edit="sql-name"], [data-edit="sql-url"]')) {
+            event.preventDefault();
+        }
+    });
 
     document.addEventListener('click', function (event) {
         const target = event.target;
@@ -2463,6 +2492,9 @@
 
         const sqlAction = target.closest('[data-sql-action]');
         if (sqlAction) {
+            sqlAction.focus({ preventScroll: true });
+            commitSqlSourceEdit('sql-name');
+            commitSqlSourceEdit('sql-url');
             const block = sqlAction.closest('.sql-block');
             const kind = block ? block.dataset.kind : null;
             if (kind) {
@@ -2488,6 +2520,11 @@
             return;
         }
         const name = action.dataset.action;
+        if (name === 'exportAllSql') {
+            action.focus({ preventScroll: true });
+            commitSqlSourceEdit('sql-name');
+            commitSqlSourceEdit('sql-url');
+        }
         if (clickedMenu) {
             clickedMenu.open = false;
             clickedMenu.querySelector('summary').focus();
@@ -2502,6 +2539,12 @@
         }
         if (name === 'switchAzureView') {
             switchAzureView(action.dataset.mode);
+            return;
+        }
+        if (name === 'editPublicContainer') {
+            publicContainerFormOpen = true;
+            rerenderAzureBrowser();
+            byId('azure-public-container-url').focus();
             return;
         }
         if (name === 'azureBrowserOpenPublicContainer') {
@@ -2568,11 +2611,6 @@
         const sqlEdit = target.dataset.edit;
         if (sqlEdit === 'sqlKind') {
             post({ type: 'setTab', tab: target.value });
-            return;
-        }
-        if (sqlEdit === 'sql-name' || sqlEdit === 'sql-url') {
-            pendingEdits.delete(sqlEdit);
-            post({ type: 'setSqlSource', field: sqlEdit.slice(4), value: target.value });
             return;
         }
         if (target.id === 'platform') {
@@ -2749,6 +2787,13 @@
         post({ type: messageType, fileId: target.dataset.fileId || null, value: value });
     });
 
+    document.addEventListener('focusout', function (event) {
+        if (!renderingPanel && event.target instanceof HTMLInputElement
+            && ['sql-name', 'sql-url'].includes(event.target.dataset.edit)) {
+            commitSqlSourceEdit(event.target.dataset.edit);
+        }
+    });
+
     document.addEventListener('keydown', function (event) {
         const result = event.target instanceof Element ? event.target.closest('#tablist .tab') : null;
         if (result && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
@@ -2764,7 +2809,7 @@
         if (event.key === 'Enter' && event.target instanceof HTMLInputElement
             && ['sql-name', 'sql-url'].includes(event.target.dataset.edit)) {
             event.preventDefault();
-            event.target.blur();
+            commitSqlSourceEdit(event.target.dataset.edit);
             return;
         }
         const mode = event.target instanceof Element

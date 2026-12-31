@@ -146,6 +146,18 @@ function validateSqlSource(field: 'name' | 'url', value: string): { value: strin
     }
 }
 
+function sqlStatementSource(state: AppStateSnapshot, dataSource: string): {
+    dataSource: string;
+    storageUrl: string;
+    dataSourceType: AppStateSnapshot['dataSourceType'] | undefined;
+} {
+    return {
+        dataSource: state.sqlSource.name || dataSource || 'MyDataSource',
+        storageUrl: state.sqlSource.url || state.storageUrl,
+        dataSourceType: state.sqlSource.url ? inferDataSourceType(state.sqlSource.url) ?? undefined : state.dataSourceType,
+    };
+}
+
 export interface ControllerDeps {
     readonly service?: NativeAnalysisService;
     readonly azure?: AzureBrowser;
@@ -708,9 +720,16 @@ export class UiController {
             case 'setStorageUrl': {
                 const value = request.value.trim();
                 if (!value) {
-                    this.discardRemoteCopy();
+                    if (this.store.state.sourceMode === 'azure') {
+                        this.activateLocalSource();
+                        this.store.update({ activeTab: 'credential_setup' });
+                        void this.host.setPreference('activeTab', 'credential_setup');
+                    } else {
+                        this.discardRemoteCopy();
+                    }
                     this.store.update({
                         storageUrl: '',
+                        sourceKind: 'local',
                         azureFolderPreview: null,
                         remoteSchema: null,
                         error: null,
@@ -1816,6 +1835,7 @@ export class UiController {
                 ...snapshot.state,
                 ...(azure ? { azure: azure.snapshot } : {}),
                 sourceMode: 'local',
+                hasRetainedLocalSource: false,
                 activeTab: 'preview',
                 storageUrl,
                 azureFolderPreview: storageUrl ? snapshot.state.azureFolderPreview : null,
@@ -1842,6 +1862,7 @@ export class UiController {
         this.store.update({
             ...(azure ? { azure: azure.snapshot } : {}),
             sourceMode: 'local',
+            hasRetainedLocalSource: false,
             activeTab: 'preview',
             sourceKind: 'local',
             storageUrl: '',
@@ -1909,6 +1930,7 @@ export class UiController {
         this.store.clearSelection();
         this.store.update({
             sourceMode: 'azure',
+            hasRetainedLocalSource: Boolean(state.locationLabel || state.sourceLabel),
             activeTab: 'preview',
             fileFilter: '',
             sourceKind: 'azure',
@@ -2249,16 +2271,17 @@ export class UiController {
                 ? { ...state.parserOverrides }
                 : undefined;
         const typedMetadata = { ...metadata, sql_type_overrides: { ...state.columnOverrides } };
+        const source = sqlStatementSource(state, state.dataSource);
         const generated = this.service.generateStatements({
             metadata: typedMetadata,
             tableName: state.tableName || null,
             schemaName: state.schemaName || 'dbo',
-            dataSource: state.sqlSource.name || state.dataSource || 'MyDataSource',
+            dataSource: source.dataSource,
             credentialName: state.credentialName || null,
             authMethod: state.authMethod || null,
             targetPlatform: state.platform,
-            storageUrl: state.sqlSource.url || state.storageUrl || null,
-            dataSourceType: state.sqlSource.url ? inferDataSourceType(state.sqlSource.url) ?? undefined : state.dataSourceType,
+            storageUrl: source.storageUrl || null,
+            dataSourceType: source.dataSourceType,
             formatName: state.formatName || null,
             parserOverrides,
         });
@@ -2428,6 +2451,7 @@ export class UiController {
             return null;
         }
         const state = this.store.state;
+        const source = sqlStatementSource(state, state.dataSource);
         return this.service.generateCompleteDocument({
             metadata: {
                 ...metadata,
@@ -2435,12 +2459,12 @@ export class UiController {
             },
             tableName: state.tableName || null,
             schemaName: state.schemaName || 'dbo',
-            dataSource: state.dataSource || 'MyDataSource',
+            dataSource: source.dataSource,
             credentialName: state.credentialName || null,
             authMethod: state.authMethod || null,
             targetPlatform: state.platform,
-            storageUrl: state.storageUrl || null,
-            dataSourceType: state.dataSourceType,
+            storageUrl: source.storageUrl || null,
+            dataSourceType: source.dataSourceType,
             formatName: state.formatName || null,
             parserOverrides:
                 Object.keys(state.parserOverrides).length > 0
@@ -2701,22 +2725,26 @@ export class UiController {
             }
             plan.matched.missing.forEach((column) => missing.add(column));
             const settings = plan.matched.settings;
+            const source = sqlStatementSource(state, settings.dataSource);
+            const storageUrl = state.sqlSource.url && layoutFiles.length === 1
+                ? source.storageUrl
+                : noSharedLayout ? null : exportStorageUrl(source.storageUrl, plan.file, {
+                    selectedPath,
+                    isFolder: Boolean(state.sqlSource.url || state.azureFolderPreview),
+                    root: urlRoot ?? undefined,
+                });
             const result = deduplicateExportPrerequisites(this.service.generateCompleteDocument({
                 metadata: { ...plan.metadata, sql_type_overrides: { ...settings.columnOverrides } },
                 tableName: assigned.tableName,
                 schemaName,
-                dataSource: settings.dataSource || 'MyDataSource',
+                dataSource: source.dataSource,
                 credentialName: settings.credentialName || null,
                 formatName: settings.formatName || null,
                 parserOverrides: { ...settings.parserOverrides },
                 authMethod: state.authMethod || null,
                 targetPlatform: state.platform,
-                storageUrl: noSharedLayout ? null : exportStorageUrl(state.storageUrl, plan.file, {
-                    selectedPath,
-                    isFolder: state.azureFolderPreview !== null,
-                    root: urlRoot ?? undefined,
-                }),
-                dataSourceType: state.dataSourceType,
+                storageUrl,
+                dataSourceType: source.dataSourceType,
             }), ledger, label);
             if (result.conflicts.length > 0) {
                 prerequisiteConflicts.push(label);

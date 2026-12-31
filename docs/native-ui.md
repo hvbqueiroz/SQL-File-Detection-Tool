@@ -347,7 +347,8 @@ two-minute cache policy; Refresh and expired-cache reopening re-list anonymously
 Disconnect and opening a local source clear it. Public input drafts and endpoints are
 never written to settings or webview persistence.
 
-The header shows **Public container · no sign-in**. Host-only selection metadata
+The **Public container** mode and URL form indicate that no sign-in is used.
+The account menu offers **Change container** after a URL has been opened. Host-only selection metadata
 (`url`, `access`) controls handoff: public file/folder selections produce canonical
 ABS URLs and explicitly select Public SQL runtime access, overriding stale managed
 identity settings. The renderer cannot supply this access identity. Storage SQL

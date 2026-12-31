@@ -69,6 +69,7 @@ export function buildWebviewHtml(options: ShellOptions): string {
         <details class="action-menu" id="change-source" hidden>
           <summary class="btn">Change</summary>
           <div class="action-menu-items">
+            <button type="button" class="btn" id="return-to-local" data-action="activateLocalSource" hidden>Return to local source</button>
             <button type="button" class="btn" data-action="openFolderDialog">Open folder…</button>
             <button type="button" class="btn" data-action="openFilesDialog">Open files…</button>
             <button type="button" class="btn" id="change-workspace-folder" data-action="useWorkspaceFolder" hidden>Use workspace folder</button>

@@ -1245,11 +1245,13 @@ test('returning from Azure restores the retained folder without a picker', async
         await ui.handle({ type: 'openAzureBrowser' });
         assert.equal(snapshot(record).sourceMode, 'azure');
         assert.equal(snapshot(record).azure.open, true);
+        assert.equal(snapshot(record).hasRetainedLocalSource, true);
 
         await ui.handle({ type: 'activateLocalSource' });
 
         assert.equal(record.dialogs.length, 0);
         assert.equal(snapshot(record).sourceMode, 'local');
+        assert.equal(snapshot(record).hasRetainedLocalSource, false);
         assert.equal(snapshot(record).azure.open, false);
         assert.deepEqual(snapshot(record).files.map((file) => file.id), retainedIds);
         assert.equal(snapshot(record).sourceLabel, retainedLocation);
@@ -1747,6 +1749,10 @@ test('SQL source fields opt in to generator escaping and leave default SQL uncha
         await ui.handle({ type: 'openStatementInEditor', kind: 'openrowset' });
         assert.equal(record.clipboard.at(-1), rendered.openrowset);
         assert.equal(record.untitled.at(-1)?.content, rendered.openrowset);
+        await ui.handle({ type: 'exportAllSql' });
+        const exported = record.saved.at(-1)?.content ?? '';
+        assert.ok(exported.includes("[Report's [2026]];--]"));
+        assert.ok(exported.includes("test''s;[tag]--"));
         assert.equal(snapshot(record).previewSqlTypes.id, 'INT');
         assert.match(baseline.create_table, /\[id\]\s+INT\b/i);
 
@@ -3312,6 +3318,15 @@ test('export all resolves a folder URL from the common directory of files added 
         assert.match(sql, /folder\/north\/sales\.csv/);
         assert.match(sql, /folder\/south\/sales\.csv/);
         assert.doesNotMatch(sql, /folder\/sales\.csv/);
+
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: 'SharedOverride' });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: 'abs://data@override.blob.core.windows.net/warehouse' });
+        await ui.handle({ type: 'exportAllSql' });
+        const overridden = record.saved[1].content;
+        assert.match(overridden, /\[SharedOverride\]/);
+        assert.match(overridden, /warehouse\/north\/sales\.csv/);
+        assert.match(overridden, /warehouse\/south\/sales\.csv/);
+        assert.doesNotMatch(overridden, /acct\.blob\.core\.windows\.net/);
     } finally {
         await ui.dispose();
         cleanup(record);

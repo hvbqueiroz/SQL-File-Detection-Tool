@@ -37,7 +37,7 @@ PolyBase
 1. Open **SQL File Detection Tool** from the Activity Bar.
 2. Choose **Open folder…**, **Open files…**, or **More sources** to browse Azure.
   If a workspace folder is open, choose **Use workspace folder** to scan it.
-  Switching back to **Local** restores the local view without opening a picker.
+  **Change > Return to local source** restores previously opened local data without a picker.
 3. Review the preview, schema mapping, and generated SQL tabs.
 
 For external storage, open **Storage setup** and paste an `abs://`, `adls://`,
