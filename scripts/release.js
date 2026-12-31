@@ -251,25 +251,44 @@ function verifyGalleryBytes(bytes, expected) {
     };
 }
 
-async function verifyGallery(manifest, client = galleryClient(), { attempts = 12, delay = 15_000, wait = sleep } = {}) {
-    assert.ok(Number.isInteger(attempts) && attempts > 0 && attempts <= 12);
+// Marketplace validation made 1.1.25 and 1.1.26 visible 4-7 minutes after upload,
+// so read-only verification polls for up to 10 minutes inside the 20-minute publish job.
+const GALLERY_VERIFY_ATTEMPTS = 40;
+const GALLERY_VERIFY_DEADLINE_MS = 10 * 60_000;
+
+async function verifyGallery(manifest, client = galleryClient(), {
+    attempts = GALLERY_VERIFY_ATTEMPTS, delay = 15_000, wait = sleep,
+    deadlineMs = GALLERY_VERIFY_DEADLINE_MS, now = Date.now,
+} = {}) {
+    assert.ok(Number.isInteger(attempts) && attempts > 0 && attempts <= GALLERY_VERIFY_ATTEMPTS);
+    assert.ok(deadlineMs > 0 && deadlineMs <= GALLERY_VERIFY_DEADLINE_MS);
+    const started = now();
+    const expired = () => now() - started >= deadlineMs;
     let versionObserved = false;
-    for (let attempt = 0; attempt < attempts; attempt++) {
+    let failure;
+    for (let attempt = 0; ; attempt++) {
+        // A sleep can overshoot, so the deadline is checked before every request.
+        if (attempt > 0 && expired()) { break; }
+        failure = undefined;
         let extension;
         try {
             extension = await client.lookup(manifest);
         } catch {
             // Metadata failure is not absence, and never authorizes an upload.
-            if (attempt + 1 === attempts) { throw new Error('Gallery verification unavailable; do not retry publication blindly'); }
+            failure = 'Gallery verification unavailable; do not retry publication blindly';
         }
         const version = extension?.versions?.find((item) => item.version === manifest.version);
         if (version) {
             versionObserved = true;
             let bytes;
+            if (expired()) {
+                failure = 'Gallery package download not confirmed; publication outcome is uncertain';
+                break;
+            }
             try {
                 bytes = await client.download(manifest);
             } catch {
-                if (attempt + 1 === attempts) { throw new Error('Gallery package download not confirmed; publication outcome is uncertain'); }
+                failure = 'Gallery package download not confirmed; publication outcome is uncertain';
             }
             if (bytes) {
                 const integrity = verifyGalleryBytes(bytes, manifest);
@@ -278,8 +297,14 @@ async function verifyGallery(manifest, client = galleryClient(), { attempts = 12
                 }
             }
         }
-        if (attempt + 1 < attempts) { await wait(delay); }
+        // Slow requests spend the same budget as the sleeps: no request starts
+        // at or after the deadline, and each request has its own timeout.
+        if (attempt + 1 >= attempts || now() - started + delay >= deadlineMs) {
+            break;
+        }
+        await wait(delay);
     }
+    if (failure) { throw new Error(failure); }
     throw new Error(versionObserved
         ? 'Gallery version exists but corrected description/integrity is not confirmed'
         : 'Gallery version is not visible within the deadline; no publish retry was attempted');

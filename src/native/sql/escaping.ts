@@ -119,6 +119,11 @@ export function escapeIdentifier(name: unknown): string {
     return collapseControlCharacters(String(name)).split(']').join(']]');
 }
 
+/** True when {@link escapeIdentifier} keeps the name's characters unchanged. */
+export function identifierPreservesName(name: unknown): boolean {
+    return collapseControlCharacters(String(name)) === String(name);
+}
+
 /** Escape a value for safe use inside a T-SQL single-quoted `'string'` literal. */
 export function quoteLiteral(value: unknown): string {
     return collapseControlCharacters(String(value)).split("'").join("''");

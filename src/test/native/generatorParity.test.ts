@@ -45,9 +45,16 @@ const baseline = loadBaseline();
  * and likewise non-default compressed columnar layouts (`ff_parquet_<hash>_format`);
  * that suffix alone is folded back before comparing. The suffix behaviour is
  * asserted in `generatorMatrix.test.ts`.
+ *
+ * Likewise, Azure SQL Database and SQL Server 2025 Parquet/Delta OPENROWSET
+ * reads carry a native-only `WITH (...)` projection that declares text as
+ * `VARCHAR(MAX)` to avoid error 16507; Python leaves inference to the engine.
+ * The projection is folded away here and asserted in `generatorMatrix.test.ts`.
  */
 function normaliseIntentionalDivergence(sql: string): string {
-    return sql.replace(/\bff_([a-z]+)_[0-9a-f]{8}_format\b/g, 'ff_$1_format');
+    return sql
+        .replace(/\bff_([a-z]+)_[0-9a-f]{8}_format\b/g, 'ff_$1_format')
+        .replace(/\n\)\nWITH \(\n(?: {4}\[[^\n]*\n)+\)\nAS \[result\];/g, '\n) AS [result];');
 }
 
 async function portableMetadata(relative: string): Promise<GeneratorMetadata> {

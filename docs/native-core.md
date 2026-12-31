@@ -229,6 +229,39 @@ dynamic-schema input is genuinely sampled, SQL generation defaults to
 `NVARCHAR(MAX)` and surfaces an override warning. Variable-width Parquet, Delta,
 and Iceberg strings also stay `NVARCHAR(MAX)` unless a trustworthy bound exists;
 external-table generation requires an explicit bounded override for LOB types.
+On Azure SQL Database and SQL Server 2025, generated Parquet and Delta
+`OPENROWSET` queries use a named `WITH` projection with plain `VARCHAR(MAX)` for
+detected string columns. This avoids the reader's inferred 8,000-byte limit
+(error 16507) without changing destination table types; both platforms were
+live-tested with this form. Every other column gets the type the Parquet/Delta
+reader itself returns (for example `REAL` for physical `FLOAT`, `DATETIME2(7)`
+for millisecond, microsecond and `INT96` timestamps), because the reader rejects
+mismatched types; destination type overrides are not applied to the reader. The
+commented quick-load under `CREATE TABLE` uses the same reader types, even for a
+file without text. Decimals are recognised in both Delta's `decimal(p,s)` and the
+Parquet/Arrow `decimal128(p, s)` spelling.
+If any column has no known reader type (nested types, including a legacy
+top-level `repeated` field, which the analyzer reports as a list, `INT64`
+nanosecond timestamps, fixed-length binary, decimals above precision 38, Parquet
+`binary`, which can also be an `ENUM` (read as `varchar`), `BSON`, `INTERVAL` or
+JSON-logical-only column, `date64`, or an unknown Delta type), the schema came
+from one Delta data file, or a column name is empty, longer than 128 characters
+or would change when escaped, the query keeps type inference and a comment says
+to add a verified `WITH` clause before reading long text. An embedded Arrow type
+the analyzer cannot decode (for example `Utf8View`) falls back to the column's
+Parquet type, and an embedded Arrow timestamp reports the unit the footer
+actually stores (as pyarrow does), so a pandas `timestamp[ns]` written as MICROS
+is read as `DATETIME2(7)`. The Azure SQL Database wildcard folder scan reuses the analyzed
+file's projection, with a comment that every matching file needs compatible
+column types and that columns missing from the analyzed file are not returned.
+
+No `COLLATE` clause is added: the documented `OPENROWSET` `WITH` grammar for SQL
+Server and Azure SQL Database has none, and only plain `VARCHAR(MAX)` was
+live-tested. The column therefore uses the database collation. Inferred Parquet
+text uses a UTF-8 collation, so in a database without a UTF-8 collation,
+characters outside its code page may be converted incorrectly (a known issue
+Microsoft documents for UTF-8 text read as `varchar`). The generated SQL says so;
+use a UTF-8 database collation for non-Latin text.
 
 **Decompression bombs.** The XLSX reader inspects each ZIP member's declared
 uncompressed size *before* inflating it and rejects three separate ways: an

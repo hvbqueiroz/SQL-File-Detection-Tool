@@ -80,7 +80,7 @@ export function deltaTypeName(raw: unknown): string {
         timestamp_ntz: 'timestamp[us]',
         decimal: 'decimal128',
     };
-    return mapping[normalized] ?? 'str';
+    return mapping[normalized] ?? `unknown<${normalized}>`;
 }
 
 interface DeltaLogState {

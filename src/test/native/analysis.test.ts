@@ -16,7 +16,9 @@ import { after, before, describe, it } from 'node:test';
 
 import type { SchemaTree } from 'hyparquet' with { 'resolution-mode': 'import' };
 
-import { buildCompressors, parquetTypeName } from '../../native/analysis/parquet';
+import { buildCompressors, columnTypeName, parquetTypeName } from '../../native/analysis/parquet';
+import { deltaTypeName } from '../../native/analysis/delta';
+import { mapTypeToSql } from '../../native/sql/typeMapping';
 import { currentIcebergPartitionSpec, currentIcebergSchema } from '../../native/analysis/iceberg';
 import { SimpleCancellationTokenSource } from '../../native/cancellation';
 import { CancellationError, LimitExceededError } from '../../native/errors';
@@ -27,7 +29,8 @@ import {
     listSupportedFormats,
 } from '../../native/detector';
 import { generateBulkInsert, generateCreateTable } from '../../native/sql/generator';
-import { generateOpenjsonColumns } from '../../native/sql/generatorHelpers';
+import { generateOpenrowset } from '../../native/sql/openrowset';
+import { columnarTextWithSchema, generateOpenjsonColumns } from '../../native/sql/generatorHelpers';
 import {
     assignExportTableNames,
     commonDirectory,
@@ -104,6 +107,12 @@ describe('format matrix', () => {
             }
         });
     }
+
+    it('keeps unknown Delta primitive types distinct from text while storing them as text', () => {
+        assert.strictEqual(deltaTypeName('string'), 'str');
+        assert.strictEqual(deltaTypeName('variant'), 'unknown<variant>');
+        assert.strictEqual(mapTypeToSql(deltaTypeName('variant')), 'NVARCHAR(MAX)');
+    });
 
     it('matches pandas precision for Excel timestamps', async () => {
         const metadata = await analyze('data sample/excel/inventory.xlsx');
@@ -1208,6 +1217,69 @@ describe('Parquet decoding bounds and legacy types', () => {
         assert.strictEqual(
             parquetTypeName(leaf({ type: 'INT64', logical_type: { type: 'TIME', isAdjustedToUTC: false, unit: 'NANOS' } })),
             'time64[ns]',
+        );
+    });
+
+    it('reads logical-only integer annotations as decoded by hyparquet', () => {
+        const leaf = (element: Record<string, unknown>): SchemaTree =>
+            ({ element: { name: 'c', ...element }, children: [], count: 1, path: ['c'] }) as unknown as SchemaTree;
+        const integer = (type: string, bitWidth: number, isSigned: boolean) =>
+            leaf({ type, logical_type: { type: 'INTEGER', bitWidth, isSigned } });
+        assert.strictEqual(parquetTypeName(integer('INT64', 64, false)), 'uint64');
+        assert.strictEqual(parquetTypeName(integer('INT32', 8, true)), 'int8');
+        assert.strictEqual(parquetTypeName(integer('INT32', 16, false)), 'uint16');
+        assert.ok(generateOpenrowset({
+            file_path: 'c.parquet',
+            file_type: 'parquet',
+            schema: [['note', 'string'], ['c', parquetTypeName(integer('INT64', 64, false))]],
+        }, { targetPlatform: 'sql_server_2025', storageUrl: 'abs://c@a.blob.core.windows.net/c.parquet' })
+            .includes('[c] DECIMAL(20,0)'));
+    });
+
+    it('reads legacy repeated leaves as lists and undecodable Arrow types from Parquet', () => {
+        const leaf = (element: Record<string, unknown>): SchemaTree =>
+            ({ element: { name: 'c', ...element }, children: [], count: 1, path: ['c'] }) as unknown as SchemaTree;
+        assert.strictEqual(columnTypeName(null, leaf({ type: 'INT32', repetition_type: 'REPEATED' })), 'list<c: int32>');
+        assert.strictEqual(columnTypeName(null, leaf({ type: 'INT32', repetition_type: 'OPTIONAL' })), 'int32');
+        const repeated = leaf({ type: 'INT32', repetition_type: 'REPEATED' });
+        assert.strictEqual(columnTypeName('int32', repeated), 'list<c: int32>');
+        assert.strictEqual(columnTypeName('list<item: int32>', repeated), 'list<item: int32>');
+        const repeatedList = {
+            element: { name: 'c', repetition_type: 'REPEATED', converted_type: 'LIST' },
+            children: [leaf({ name: 'element', type: 'INT32', repetition_type: 'REPEATED' })],
+            count: 1,
+            path: ['c'],
+        } as unknown as SchemaTree;
+        assert.strictEqual(columnTypeName(null, repeatedList), parquetTypeName(repeatedList));
+        assert.match(parquetTypeName(repeatedList), /^list</);
+        const text = leaf({ type: 'BYTE_ARRAY', converted_type: 'UTF8', repetition_type: 'OPTIONAL' });
+        assert.strictEqual(columnTypeName('unknown', text), 'string');
+        assert.strictEqual(columnTypeName('large_string', text), 'large_string');
+        // pyarrow keeps the stored timestamp unit and restores only the time zone.
+        const timestamp = (unit: string, isAdjustedToUTC: boolean) =>
+            leaf({ type: 'INT64', logical_type: { type: 'TIMESTAMP', isAdjustedToUTC, unit } });
+        assert.strictEqual(columnTypeName('timestamp[ns]', timestamp('MICROS', false)), 'timestamp[us]');
+        assert.strictEqual(
+            columnTypeName('timestamp[ns, tz=Europe/Paris]', timestamp('MICROS', true)),
+            'timestamp[us, tz=Europe/Paris]',
+        );
+        assert.strictEqual(columnTypeName('timestamp[s]', timestamp('MILLIS', false)), 'timestamp[ms]');
+        assert.strictEqual(columnTypeName('timestamp[ns]', timestamp('NANOS', false)), 'timestamp[ns]');
+        assert.strictEqual(columnTypeName('timestamp[ns]', leaf({ type: 'INT96' })), 'timestamp[ns]');
+        assert.ok(generateOpenrowset({
+            file_path: 'c.parquet',
+            file_type: 'parquet',
+            schema: [['note', 'string'], ['c', columnTypeName('timestamp[ns]', timestamp('MICROS', false))]],
+            parquet_physical_types: { note: 'BYTE_ARRAY', c: 'INT64' },
+        }, { targetPlatform: 'azure_sql_db', storageUrl: 'abs://c@a.blob.core.windows.net/c.parquet' })
+            .includes('[c] DATETIME2(7)'));
+        assert.strictEqual(
+            columnarTextWithSchema({
+                file_path: 'c.parquet',
+                file_type: 'parquet',
+                schema: [['note', 'string'], ['c', 'list<c: int32>']],
+            }),
+            null,
         );
     });
 });

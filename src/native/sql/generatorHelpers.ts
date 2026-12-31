@@ -16,6 +16,7 @@ import { TARGET_TABLE_MAX_COLUMNS } from '../limits';
 import {
     affixedIdentifier,
     escapeIdentifier,
+    identifierPreservesName,
     padRight,
     quoteJsonPath,
     quoteLiteral,
@@ -443,6 +444,146 @@ export function openrowsetWithSchema(
             ? cols.join(',\n')
             : `${' '.repeat(indent)}[data] NVARCHAR(MAX)`;
     return ['WITH (', body, terminator];
+}
+
+export const COLUMNAR_TEXT_PROJECTION_GUIDANCE =
+    '-- For long text, supply an explicit WITH schema using VARCHAR(MAX) to avoid error 16507.';
+
+/** Shown above every generated VARCHAR(MAX) reader projection. */
+export const COLUMNAR_TEXT_COLLATION_NOTE = [
+    '-- Text columns are read as VARCHAR(MAX) to avoid the inferred 8,000-byte limit (error 16507).',
+    '-- They use the database collation: without a UTF-8 collation, characters outside its code page',
+    '-- may be converted incorrectly. Use a UTF-8 database collation for non-Latin text.',
+];
+
+/** Shown above a wildcard scan that reuses the analyzed file's reader projection. */
+export const COLUMNAR_WILDCARD_SCHEMA_NOTE = [
+    '-- The WITH clause comes from the analyzed file: every matching file needs compatible',
+    '-- column types, and columns missing from the analyzed file are not returned.',
+];
+
+/** Platforms whose Parquet/Delta OPENROWSET infers 8,000-byte text and is live-tested with VARCHAR(MAX). */
+export function usesColumnarTextProjection(platform: TargetPlatform, fileType: unknown): boolean {
+    return (platform === 'azure_sql_db' || platform === 'sql_server_2025')
+        && (fileType === 'parquet' || fileType === 'delta');
+}
+
+const COLUMNAR_READER_TYPES: ReadonlyMap<string, string> = new Map([
+    ['bool', 'BIT'],
+    ['int8', 'SMALLINT'],
+    ['int16', 'SMALLINT'],
+    ['int32', 'INT'],
+    ['int64', 'BIGINT'],
+    ['uint8', 'TINYINT'],
+    ['uint16', 'INT'],
+    ['uint32', 'BIGINT'],
+    ['uint64', 'DECIMAL(20,0)'],
+    // Parquet physical FLOAT is read as real; float32 is Delta's name for it.
+    ['float', 'REAL'],
+    ['float32', 'REAL'],
+    ['double', 'FLOAT'],
+    ['float64', 'FLOAT'],
+    ['date32[day]', 'DATE'],
+    ['time32[ms]', 'TIME(7)'],
+    ['time64[us]', 'TIME(7)'],
+    ['binary', 'VARBINARY(MAX)'],
+    // Only an embedded Arrow LargeBinary type yields this name, never an ENUM.
+    ['large_binary', 'VARBINARY(MAX)'],
+]);
+
+/**
+ * The type the Parquet/Delta reader itself returns for a detected column, or
+ * null when it has no known reader mapping. Text becomes VARCHAR(MAX) instead
+ * of the inferred VARCHAR(8000). Microsoft maps non-UTC INT64 timestamps to
+ * bigint, but live inference on both platforms returned datetime2(7) for them.
+ */
+function columnarReaderType(
+    type: string,
+    physicalType: string | undefined,
+    fileType: unknown,
+): string | null {
+    if (type === 'string' || type === 'str' || type === 'large_string') {
+        return 'VARCHAR(MAX)';
+    }
+    if (
+        /^timestamp\[(?:ms|us)(?:,\s*tz=[^\]]+)?\]$/.test(type)
+        || (physicalType === 'INT96' && /^timestamp\[ns\]$/.test(type))
+    ) {
+        return 'DATETIME2(7)';
+    }
+    // Delta reports decimal(p,s); Parquet footers and Arrow schemas decimal128(p, s).
+    const decimal = /^decimal(?:32|64|128|256)?\((\d+),\s*(\d+)\)$/.exec(type);
+    if (decimal) {
+        const [precision, scale] = [Number(decimal[1]), Number(decimal[2])];
+        return precision >= 1 && precision <= 38 && scale <= precision
+            ? `DECIMAL(${precision},${scale})`
+            : null;
+    }
+    // A Parquet "binary" can be an ENUM, BSON, INTERVAL or JSON-logical-only
+    // column; PolyBase reads ENUM as varchar, so only Delta binary is projected.
+    if (type === 'binary') {
+        return fileType === 'delta' ? 'VARBINARY(MAX)' : null;
+    }
+    return COLUMNAR_READER_TYPES.get(type) ?? null;
+}
+
+/**
+ * Return a named Parquet/Delta reader projection built from the file's own
+ * types, or null when any column lacks a known reader type. Destination type
+ * overrides are deliberately not applied.
+ */
+export function columnarReaderWithSchema(
+    metadata: GeneratorMetadata,
+): { lines: string[]; hasText: boolean } | null {
+    const schema = metadata.schema;
+    if (
+        !schema?.length
+        || exceedsTargetTableColumnLimit(metadata)
+        // One data file's schema can omit Delta partition or evolved columns.
+        || metadata.schema_inference === 'underlying_parquet_file'
+    ) {
+        return null;
+    }
+
+    const physicalTypes = metadata.parquet_physical_types ?? {};
+    let hasText = false;
+    const columns: string[] = [];
+    for (const [name, detectedType] of schema) {
+        const type = String(detectedType).trim().toLowerCase();
+        const physical = Object.prototype.hasOwnProperty.call(physicalTypes, name)
+            ? String(physicalTypes[name]).toUpperCase()
+            : undefined;
+        const sqlType = columnarReaderType(type, physical, metadata.file_type);
+        // A WITH column must be a valid sysname: 1-128 characters, unaltered by escaping.
+        const nameText = String(name);
+        if (
+            sqlType === null
+            || nameText.length === 0
+            || nameText.length > 128
+            || !identifierPreservesName(nameText)
+        ) {
+            return null;
+        }
+        hasText ||= sqlType === 'VARCHAR(MAX)';
+        columns.push(`    [${escapeIdentifier(name)}] ${sqlType}`);
+    }
+    return { lines: ['WITH (', columns.join(',\n'), ')'], hasText };
+}
+
+/**
+ * The reader projection when the file has a text column, [] when it has none
+ * (inference cannot hit error 16507), or null when it cannot be built safely.
+ */
+export function columnarTextWithSchema(metadata: GeneratorMetadata): string[] | null {
+    const projection = columnarReaderWithSchema(metadata);
+    if (projection === null) {
+        return null;
+    }
+    if (!projection.hasText) {
+        return [];
+    }
+    validateUniqueColumnNames(metadata.schema!);
+    return projection.lines;
 }
 
 /** A bracketed comma-separated column list, optionally qualified by an alias. */

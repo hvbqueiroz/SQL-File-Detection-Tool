@@ -2443,6 +2443,15 @@ test('a known URL configures credential SQL without requiring file analysis', as
         await ui.handle({ type: 'setStorageGoal', value: 'openrowset' });
         assert.match(snapshot(record).statements?.credential_setup ?? '', /OPENROWSET\s*\(/);
 
+        for (const platform of ['azure_sql_db', 'sql_server_2025'] as const) {
+            await ui.handle({ type: 'setPlatform', platform });
+            const template = snapshot(record).statements?.credential_setup ?? '';
+            assert.match(template, /THE READ BELOW USES TYPE INFERENCE: ADD A WITH CLAUSE BEFORE READING LONG TEXT/, platform);
+            assert.match(template, /Supply the real column definitions in a WITH clause/, platform);
+            assert.match(template, /VARCHAR\(MAX\) to avoid error 16507/, platform);
+            assert.doesNotMatch(template, /replace_with_actual_column/, platform);
+        }
+
         await ui.handle({
             type: 'setStorageUrl',
             value: 'abs://data@myaccount.blob.core.windows.net/orders.csv',

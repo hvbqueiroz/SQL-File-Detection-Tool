@@ -76,6 +76,7 @@ export {
     type StatementOptions,
 } from './sql/generator';
 export { generateOpenrowset, type OpenrowsetOptions } from './sql/openrowset';
+export { usesColumnarTextProjection } from './sql/generatorHelpers';
 export {
     assignExportTableNames,
     commentOutScript,

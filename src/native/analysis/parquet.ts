@@ -136,6 +136,11 @@ function logicalUnit(logical: LogicalTypeLike | undefined): string {
     return 'ms';
 }
 
+/** hyparquet decodes the Parquet INT logical type as "INTEGER". */
+function isIntegerLogicalType(logical: LogicalTypeLike | undefined): boolean {
+    return logical?.type === 'INTEGER' || logical?.type === 'INT';
+}
+
 function decimalName(element: SchemaElement, logical: LogicalTypeLike | undefined): string {
     const precision = logical?.precision ?? element.precision ?? 0;
     const scale = logical?.scale ?? element.scale ?? 0;
@@ -182,8 +187,8 @@ export function parquetTypeName(node: SchemaTree): string {
         case 'INT96':
             return 'timestamp[ns]';
         case 'INT32': {
-            if (logical?.type === 'INT') {
-                return `${logical.isSigned === false ? 'u' : ''}int${logical.bitWidth ?? 32}`;
+            if (isIntegerLogicalType(logical)) {
+                return `${logical?.isSigned === false ? 'u' : ''}int${logical?.bitWidth ?? 32}`;
             }
             if (logical?.type === 'DATE' || converted === 'DATE') {
                 return 'date32[day]';
@@ -205,8 +210,8 @@ export function parquetTypeName(node: SchemaTree): string {
             return 'int32';
         }
         case 'INT64': {
-            if (logical?.type === 'INT') {
-                return `${logical.isSigned === false ? 'u' : ''}int${logical.bitWidth ?? 64}`;
+            if (isIntegerLogicalType(logical)) {
+                return `${logical?.isSigned === false ? 'u' : ''}int${logical?.bitWidth ?? 64}`;
             }
             if (logical?.type === 'TIMESTAMP') {
                 const unit = logicalUnit(logical);
@@ -293,6 +298,37 @@ function isMapGroup(element: SchemaElement): boolean {
 }
 
 /**
+ * Use the stored unit of an INT64 timestamp, keeping any Arrow time zone. A
+ * writer can store Arrow `timestamp[ns]` or `timestamp[s]` as MICROS or
+ * MILLIS, and pyarrow (ApplyOriginalStorageMetadata) restores only the zone.
+ */
+function storedTimestampUnit(typeName: string, node: SchemaTree): string {
+    const arrow = /^timestamp\[(s|ms|us|ns)(.*)\]$/.exec(typeName);
+    if (!arrow || node.element.type !== 'INT64') {
+        return typeName;
+    }
+    const stored = /^timestamp\[(ms|us|ns)/.exec(parquetTypeName(node));
+    return stored ? `timestamp[${stored[1]}${arrow[2]}]` : typeName;
+}
+
+/**
+ * Type name of a top-level column, from its embedded Arrow type when there is
+ * one. A newer Arrow type this reader cannot decode (for example Utf8View)
+ * falls back to the Parquet type, and a legacy `repeated` field without a LIST
+ * annotation is a collection, which `pyarrow` reads as a list of its element.
+ */
+export function columnTypeName(arrowTypeName: string | null, node: SchemaTree): string {
+    const typeName = arrowTypeName !== null && arrowTypeName !== 'unknown'
+        ? storedTimestampUnit(alignWithParquet(arrowTypeName, node), node)
+        : parquetTypeName(node);
+    // The footer's repetition wins over a scalar type, but an existing list is not wrapped twice.
+    return node.element.repetition_type === 'REPEATED'
+        && !/^(?:large_|fixed_size_)?list</.test(typeName)
+        ? `list<${node.element.name}: ${typeName}>`
+        : typeName;
+}
+
+/**
  * Reconcile an Arrow-derived type name with the Parquet schema.
  *
  * `pyarrow` reports Parquet nested types using the *Parquet* child names, not
@@ -353,7 +389,7 @@ export async function readParquetFooter(
         arrowFields.forEach((field, index) => {
             const node = tree.children[index];
             const name = field.name || node.element.name;
-            fields.push([name, alignWithParquet(field.typeName, node)]);
+            fields.push([name, columnTypeName(field.typeName, node)]);
             if (field.nullable) {
                 nullableColumns.push(name);
             }
@@ -361,7 +397,7 @@ export async function readParquetFooter(
     } else {
         for (const child of tree.children) {
             const name = child.element.name;
-            fields.push([name, parquetTypeName(child)]);
+            fields.push([name, columnTypeName(null, child)]);
             if (child.element.repetition_type !== 'REQUIRED') {
                 nullableColumns.push(name);
             }
