@@ -1082,10 +1082,12 @@ test('an incompatible Azure source stays in the browser and generates no setup',
     };
     const controller = new UiController(host, store, { azure: subject });
     try {
+        const priorStatements = store.state.statements;
         await controller.handle({ type: 'azureBrowserUseSelectedFile' });
         assert.equal(store.state.azure.open, true);
         assert.equal(store.state.storageUrl, '');
-        assert.equal(store.state.statements, null);
+        assert.equal(store.state.sourceMode, 'local');
+        assert.equal(store.state.statements, priorStatements);
         assert.match(store.state.error ?? '', /not supported by the current SQL platform/);
     } finally {
         await controller.dispose();

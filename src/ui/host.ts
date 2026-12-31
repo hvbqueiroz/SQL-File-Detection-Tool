@@ -50,8 +50,8 @@ export interface UiHost {
     log(message: string): void;
 
     /** Persisted, non-sensitive preferences. */
-    getPreference<T>(key: string, fallback: T): T;
-    setPreference(key: string, value: unknown): Promise<void>;
+    getPreference<T>(key: string, fallback: T, scope?: 'workspace'): T;
+    setPreference(key: string, value: unknown, scope?: 'workspace'): Promise<void>;
 
     /** Reveal the wider editor panel. */
     openPanel(): Promise<void>;

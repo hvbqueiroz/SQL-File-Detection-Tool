@@ -2,16 +2,24 @@
 
 ## Unreleased
 
-## [1.1.28] - 2026-12-30
+## [1.1.29] - 2026-12-30
 
 ### Changed
 
 - Split **Open folder** and **Open files** into separate native pickers so
   individual files can be picked on Windows and Linux. Pickers start at the last
   opened local directory, or the first workspace folder.
-- **Browse local** no longer opens a dialog. The Preview start screen offers
-  both pickers, a workspace folder shortcut, and **Browse Azure**. The Explorer
-  shows the opened folder or file set rather than the file being previewed.
+- The Preview start screen offers both local pickers, a workspace shortcut,
+  and Azure options under **More sources**. Once loaded, the header shows the
+  selected source and offers one **Change** menu.
+- Simplified Azure browsing with **Signed in** and **Public container** modes,
+  a **Back** button, and one account menu for Refresh and Disconnect.
+- Replaced the banner and individual statement tabs with a compact themed
+  header and four tabs: **Preview**, **Schema**, **SQL**, and **Storage setup**.
+- Preview headings show the generated SQL types and detected-type tooltips.
+  Schema includes expandable file details. SQL highlights syntax, folds its
+  leading comments without changing copied text, and accepts opt-in,
+  workspace-scoped storage overrides.
 
 ## [1.1.27] - 2026-12-30
 

@@ -65,33 +65,16 @@ body {
 /* -------------------------------------------------------------- header --- */
 
 .app-header {
-  color: var(--vscode-button-foreground);
-  background: linear-gradient(
-    135deg,
-    var(--vscode-button-background),
-    var(--vscode-textLink-activeForeground, var(--vscode-button-background))
-  );
-  border: 1px solid var(--vscode-panel-border, transparent);
+  color: var(--vscode-foreground);
+  background: var(--vscode-editor-background);
+  border: 1px solid var(--vscode-panel-border, var(--vscode-contrastBorder, transparent));
   border-bottom: 0;
   border-radius: 10px 10px 0 0;
-  padding: 13px 16px;
+  padding: 6px 8px;
 }
 
-.title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.title-copy {
-  flex: 1 1 auto;
-}
-
-.title-copy p {
-  margin: 2px 0 0;
-  font-size: 0.82em;
-  opacity: 0.78;
+body.surface-sidebar .app-header {
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
 }
 
 h1 {
@@ -113,34 +96,91 @@ h3 {
 }
 
 .version {
-  font-size: 0.85em;
-  color: inherit;
-  opacity: 0.8;
+  font-size: 0.78em;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
 }
+
+.preview-sql-type {
+  display: block;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+  font-weight: normal;
+  white-space: nowrap;
+}
+
+.sql-source-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.sql-source-fields .field {
+  min-width: min(185px, 100%);
+}
+
+.sql-about,
+.file-details {
+  margin: 8px 0;
+}
+
+.sql-about pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sql-token-comment { color: var(--vscode-descriptionForeground, var(--vscode-foreground)); }
+.sql-token-string { color: var(--vscode-debugTokenExpression-string, var(--vscode-textPreformat-foreground)); }
+.sql-token-number { color: var(--vscode-debugTokenExpression-number, var(--vscode-textPreformat-foreground)); }
+.sql-token-identifier { color: var(--vscode-symbolIcon-fieldForeground, var(--vscode-foreground)); }
+.sql-token-keyword { color: var(--vscode-symbolIcon-keywordForeground, var(--vscode-textLink-foreground)); font-weight: 600; }
 
 .toolbar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 8px;
+  justify-content: space-between;
 }
 
-.toolbar-title {
-  margin-right: 2px;
-  font-size: 0.86em;
-  font-weight: 600;
-  opacity: 0.86;
-}
-
-.source-tabs {
-  display: inline-flex;
-  align-items: stretch;
-  flex: 1 1 260px;
+.source-line {
+  position: relative;
+  display: flex;
+  align-items: center;
   max-width: 100%;
-  border: 1px solid rgba(255, 255, 255, 0.32);
-  border-radius: var(--radius);
+  min-width: 0;
+  gap: 6px;
+}
+
+.source-line > span {
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.action-menu > summary {
+  white-space: nowrap;
+}
+
+.action-menu-items {
+  display: grid;
+  gap: 3px;
+  padding: 5px;
+  background: var(--vscode-menu-background, var(--vscode-editor-background));
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border, var(--vscode-focusBorder)));
+}
+
+.action-menu-items .btn {
+  text-align: start;
+}
+
+.source-line .action-menu-items,
+.azure-overflow .action-menu-items {
+  position: absolute;
+  z-index: 4;
+  inset-inline-start: 0;
+  width: max-content;
+  max-width: calc(100vw - 24px);
 }
 
 .toolbar-actions {
@@ -148,63 +188,31 @@ h3 {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 
-.app-header .source-tab {
-  flex: 1 1 0;
-  min-height: 28px;
-  padding: 4px 8px;
-  border: 0;
-  border-right: 1px solid rgba(255, 255, 255, 0.24);
-  border-radius: 0;
-}
-
-.app-header .source-tab:last-child {
-  border-right: 0;
-}
-
-.app-header .source-tab.active,
-.app-header .source-tab[aria-selected='true'] {
-  color: var(--vscode-button-background);
-  background: var(--vscode-button-foreground);
-}
-
-.app-header .source-tab.active:hover:not(:disabled) {
-  background: var(--vscode-list-hoverBackground);
-}
-
-.option-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--gap);
-  align-items: flex-end;
-  margin-top: 8px;
-}
-
-.app-header .field > span,
-.app-header .help {
-  color: inherit;
-  opacity: 0.82;
-}
-
-.app-header .btn {
+.azure-modes .btn[aria-pressed='true'] {
   color: var(--vscode-button-foreground);
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.32);
+  background: var(--vscode-button-background);
 }
 
-.app-header .btn.primary {
-  color: var(--vscode-button-background);
-  background: var(--vscode-button-foreground);
-  border-color: var(--vscode-button-foreground);
+.azure-modes .btn[aria-pressed='true']:hover:not(:disabled) {
+  background: var(--vscode-button-hoverBackground, var(--vscode-button-background));
 }
 
-.app-header .btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.22);
+.platform-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  font-size: 0.88em;
 }
 
-.app-header .btn.primary:hover:not(:disabled) {
-  background: var(--vscode-list-hoverBackground);
+.platform-control select {
+  min-width: 0;
+  width: auto;
+  max-width: 100%;
 }
 
 .help {
@@ -266,6 +274,7 @@ h3 {
 
 select,
 input[type='text'],
+input[type='search'],
 input[type='url'],
 input[type='number'] {
   font-family: inherit;
@@ -386,38 +395,11 @@ body.surface-sidebar .file-list {
   text-transform: uppercase;
 }
 
-.source-location-row {
-  display: grid;
-  gap: 4px;
-  margin-top: 6px;
-}
-
-.source-location-label {
-  color: var(--vscode-descriptionForeground);
-  font-size: 0.78em;
-  font-weight: 600;
-}
-
-.source-location-row .source {
-  min-width: 0;
-  margin: 0;
-}
-
-.explorer-source-actions,
 .start-actions {
   display: flex;
+  align-items: flex-start;
   flex-wrap: wrap;
   gap: 6px;
-}
-
-.explorer-source-actions {
-  margin-top: 6px;
-}
-
-.explorer-source-actions .btn,
-button.explorer-source-actions {
-  padding: 2px 6px;
-  white-space: nowrap;
 }
 
 .source {
@@ -745,6 +727,10 @@ thead th {
   overflow: auto;
   border: 1px solid var(--vscode-panel-border, transparent);
   border-radius: var(--radius);
+}
+
+.preview-table-scroll th {
+  white-space: nowrap;
 }
 
 .sql-block {
@@ -1418,34 +1404,32 @@ body.surface-panel [data-action='openInEditor'] {
   background: var(--vscode-sideBar-background);
 }
 
-.azure-identity {
+.azure-browser-bar,
+.azure-modes {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 9px;
-  min-width: 200px;
-  margin-right: auto;
+  gap: 5px;
 }
 
-.azure-identity h2,
-.azure-identity p {
-  margin: 0;
+.azure-browser-bar {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, transparent);
 }
 
-.azure-identity p {
-  color: var(--vscode-descriptionForeground);
-  font-size: 0.8em;
+.azure-overflow {
+  position: relative;
+  margin-inline-start: auto;
 }
 
-.azure-avatar {
-  display: grid;
-  width: 34px;
-  height: 34px;
-  place-items: center;
-  border-radius: 50%;
-  color: var(--vscode-button-foreground);
-  background: var(--vscode-button-background);
-  font-size: 0.8em;
-  font-weight: 700;
+.azure-overflow .action-menu-items {
+  inset-inline: auto 0;
+  width: min(230px, calc(100vw - 24px));
+}
+
+.azure-account-details {
+  margin: 3px;
+  overflow-wrap: anywhere;
 }
 
 .azure-identity-field {
@@ -1467,12 +1451,6 @@ body.surface-panel [data-action='openInEditor'] {
   grid-column: 1 / -1;
   color: var(--vscode-descriptionForeground);
   font-size: 0.75em;
-}
-
-.azure-identity-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
 }
 
 .azure-layout {

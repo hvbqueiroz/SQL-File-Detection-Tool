@@ -166,12 +166,14 @@ class VsCodeUiHost implements UiHost {
         this.output.appendLine(redact(message));
     }
 
-    getPreference<T>(key: string, fallback: T): T {
-        return this.context.globalState.get<T>(`native.${key}`, fallback);
+    getPreference<T>(key: string, fallback: T, scope?: 'workspace'): T {
+        const state = scope === 'workspace' ? this.context.workspaceState : this.context.globalState;
+        return state.get<T>(`native.${key}`, fallback);
     }
 
-    async setPreference(key: string, value: unknown): Promise<void> {
-        await this.context.globalState.update(`native.${key}`, value);
+    async setPreference(key: string, value: unknown, scope?: 'workspace'): Promise<void> {
+        const state = scope === 'workspace' ? this.context.workspaceState : this.context.globalState;
+        await state.update(`native.${key}`, value);
     }
 
     async openPanel(): Promise<void> {

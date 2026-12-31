@@ -278,14 +278,6 @@ async function smoke(options) {
             'sqlFileDetectionTool.defaultView': 'editor',
         }));
         writeFixtures(path.join(root, 'workspace/samples'), 3);
-        const stressBytes = fixtureBytes(100)['sample.csv'];
-        for (let index = 0; index < 1024; index++) {
-            fs.writeFileSync(path.join(root, 'workspace/stress', `part-${index}.csv`), stressBytes);
-        }
-        if (options.progressivePreview) {
-            fs.writeFileSync(path.join(root, 'workspace/large.csv'),
-                '\ufeffid,label,amount\n' + '1,fixture_progressive_sample,7\n'.repeat(400_000));
-        }
         const executable = resolveExecutable(options.code
             ? options.code
             : await require('@vscode/test-electron').downloadAndUnzipVSCode({
@@ -353,9 +345,14 @@ async function smoke(options) {
             }, bounded);
         };
         const tab = async (ui, name) => {
-            await ui.locator(`[data-tab="${name}"]`).click();
+            const tabId = name === 'create_table' ? 'sql' : name;
+            await ui.locator(`[data-tab="${tabId}"]`).click();
             await waitFor(`the ${name} tab`, async () =>
-                (await ui.locator(`[data-tab="${name}"]`).getAttribute('aria-selected')) === 'true', bounded);
+                (await ui.locator(`[data-tab="${tabId}"]`).getAttribute('aria-selected')) === 'true', bounded);
+            if (name === 'create_table') {
+                await ui.locator('select[data-edit="sqlKind"]').selectOption(name);
+                await settled((state) => state.activeTab === name);
+            }
         };
         const verifyTyped = async (control, expected, matches) => {
             try {
@@ -428,36 +425,62 @@ async function smoke(options) {
 
         const localStart = ui.locator('#local-start');
         await localStart.waitFor({ state: 'visible' });
-        assert.equal(await localStart.getByRole('button').count(), 4);
-        assert.equal(await ui.locator('#explorer-local-actions').getByRole('button').count(), 2);
-        await ui.locator('[data-source-mode="local"]').press('Enter');
+        assert.equal(await localStart.getByRole('button').count(), 3);
+        assert.equal(await ui.locator('#change-source').isVisible(), false);
+        const moreSources = localStart.locator('#more-sources summary');
+        await moreSources.press('ArrowDown');
+        const browseAzure = localStart.getByRole('button', { name: 'Browse Azure…' });
+        assert.equal(await browseAzure.evaluate((button) => button === document.activeElement), true);
+        await browseAzure.press('Space');
+        await ui.locator('#azure-browser').waitFor({ state: 'visible' });
+        const signedIn = ui.getByRole('button', { name: 'Signed in', exact: true });
+        const publicMode = ui.getByRole('button', { name: 'Public container', exact: true });
+        assert.equal(await signedIn.getAttribute('aria-pressed'), 'true');
+        await signedIn.press('ArrowRight');
+        assert.equal(await publicMode.getAttribute('aria-pressed'), 'true');
+        await ui.locator('#azure-public-container-form').waitFor({ state: 'visible' });
+        await publicMode.press('Escape');
+        await ui.locator('#azure-browser').waitFor({ state: 'hidden' });
+        assert.equal(await moreSources.evaluate((summary) => summary === document.activeElement), true);
+        await command('probe');
+        report.checks.push('Keyboard navigation opens More sources, switches Azure modes, and restores focus without sign-in or fetch');
+
         await localStart.getByRole('button', { name: 'Use workspace folder as the source' }).click();
         await localStart.waitFor({ state: 'hidden' });
-        assert.equal(await ui.locator('#source-label').getAttribute('title'), path.join(root, 'workspace'));
-        report.checks.push('Local start actions render, switching to Browse local stays non-modal, and the workspace shortcut opens the selected root');
-
-        await ui.locator('[data-source-mode="local"]').focus();
-        await ui.locator('[data-source-mode="local"]').press('ArrowRight');
-        await ui.locator('[data-source-mode="azure"]').press('Enter');
-        await ui.locator('#azure-browser').waitFor({ state: 'visible' });
-        await ui.locator('[data-source-mode="azure"]').press('Escape');
+        const sourcePath = await ui.locator('#source-label').getAttribute('title');
+        assert.ok(sourcePath && path.isAbsolute(sourcePath), 'Source displays a full local path in its tooltip');
+        assert.equal(path.relative(path.join(root, 'workspace'), sourcePath), '');
+        await settled((state) => state.selectedFileId !== null && state.previewCount !== null && !state.error);
+        const change = ui.locator('#change-source summary');
+        const openPublic = ui.getByRole('button', { name: 'Open public container URL…', includeHidden: true });
+        await waitFor('Change menu options to enable after workspace analysis', () => openPublic.isEnabled(), bounded);
+        await change.press('ArrowUp');
+        assert.equal(await openPublic.evaluate((button) => button === document.activeElement), true,
+            'ArrowUp focuses the last available source action');
+        await openPublic.press('Enter');
+        await ui.locator('#azure-public-container-form').waitFor({ state: 'visible' });
+        await ui.locator('#azure-back').press('Enter');
         await ui.locator('#azure-browser').waitFor({ state: 'hidden' });
-        await command('probe');
-        report.checks.push('Source keyboard navigation and Azure open/Escape close do not sign in or fetch');
+        assert.equal(await change.evaluate((summary) => summary === document.activeElement), true);
+        assert.equal(await ui.locator('#source-label').getAttribute('title'), sourcePath);
+        report.checks.push('Workspace shortcut opens the selected root; Change opens Public container without clearing the source');
 
         await command('analyze', { sample: 'samples' });
         await settled((state) => state.previewCount === 3 && !state.error);
         await ui.locator('.file-item').filter({ hasText: 'sample.csv' }).click();
         await settled((state) => state.activeTab === 'preview' && state.previewCount === 3);
         assert.match(await ui.locator('#panel tbody').innerText(), /fixture_001/);
+        assert.match(await ui.locator('#panel caption').innerText(), /Showing 3 of 3 rows/);
+        assert.equal(await ui.locator('.preview-sql-type').count(), 3);
+        assert.match(await ui.locator('#panel th').first().getAttribute('title'), /Detected type:/);
         await ui.locator('#file-list').focus();
         await ui.locator('#file-list').press('End');
         await settled((state) => state.previewCount === 3);
         await ui.locator('.file-item').filter({ hasText: 'sample.csv' }).click();
         await settled();
-        await tab(ui, 'metadata');
-        assert.match(await ui.locator('#panel').innerText(), /Columns\s+3/);
         await tab(ui, 'schema');
+        await ui.getByText('File details', { exact: true }).click();
+        assert.match(await ui.locator('.file-details').innerText(), /Columns\s+3/);
         const override = ui.getByRole('textbox', { name: 'SQL type for label', exact: true });
         await override.focus();
         await selectAllStable(override);
@@ -465,6 +488,10 @@ async function smoke(options) {
         await verifyTyped(override, 'NVARCHAR(80)', (state) => state.columnOverrides.label === 'NVARCHAR(80)');
         assert.equal(await override.inputValue(), 'NVARCHAR(80)');
         await tab(ui, 'create_table');
+        assert.equal(await ui.getByText('About this statement', { exact: true }).count(), 1);
+        assert.equal(await ui.locator('.sql-about').evaluate((details) => details.open), false);
+        assert.ok(await ui.locator('.sql-token-keyword').count() > 0);
+        assert.equal(await ui.getByLabel('Data source name', { exact: true }).getAttribute('placeholder'), 'MyDataSource');
         await revealNamingControls(ui);
         const tableName = ui.locator('[data-edit="tableName"]');
         await tableName.focus();
@@ -484,7 +511,8 @@ async function smoke(options) {
         probe = await waitFor('real SQL editor document', async () => {
             const result = await command('probe');
             return result.activeSqlDocument &&
-                result.documents.some((text) => text.includes('[sales data].[edited_smoke_table]')) ? result : false;
+                result.documents.some((text) => text.includes('-- CREATE TABLE')
+                    && text.includes('[sales data].[edited_smoke_table]')) ? result : false;
         }, bounded);
         await command('closeSqlDocument');
         await command('editor');
@@ -523,7 +551,7 @@ async function smoke(options) {
         await settled((state) => state.importProfiles.length === 0 && state.columnOverrides.label === 'NVARCHAR(80)');
         report.checks.push('Per-file settings survive A/B/A selection; Reset/Undo and profile Save/Apply/Delete keep the correct file');
 
-        await ui.locator('[data-source-tab="credential_setup"]').click();
+        await tab(ui, 'credential_setup');
         const draft = 'abs://samples@sqlfdtdemo.blob.core.windows.net/unsubmitted.csv';
         await ui.locator('.storage-url-input').fill(draft);
         await ui.locator('#platform').selectOption('sql_server_2025');
@@ -541,7 +569,7 @@ async function smoke(options) {
         await waitFor('SQL preserves the spaced schema name from the sidebar', async () =>
             (await ui.locator('.sql code').innerText()).includes('[regional data].[edited_smoke_table]'), bounded);
         report.checks.push('Both surfaces preserve typed object-name spaces and expanded parser controls through host acknowledgements and validation errors');
-        await ui.locator('[data-source-tab="credential_setup"]').click();
+        await tab(ui, 'credential_setup');
         await ui.locator('.storage-url-input').fill(draft);
         await command('hideSidebar');
         await command('sidebar');
@@ -561,6 +589,10 @@ async function smoke(options) {
         assert.equal(probe.snapshot.columnOverrides.label, 'NVARCHAR(80)');
         report.checks.push('Draft survives unrelated state updates and sidebar renderer recreation; edits/settings survive sidebar/editor relocation and panel recreation');
 
+        const stressBytes = fixtureBytes(100)['sample.csv'];
+        for (let index = 0; index < 1024; index++) {
+            fs.writeFileSync(path.join(root, 'workspace/stress', `part-${index}.csv`), stressBytes);
+        }
         const cancelClick = ui.locator('#cancel').click();
         await command('analyze', { sample: 'stress' });
         await cancelClick;
@@ -572,6 +604,8 @@ async function smoke(options) {
         report.checks.push('Cancel real directory analysis, then select and preview a different file without stale results');
 
         if (options.progressivePreview) {
+            fs.writeFileSync(path.join(root, 'workspace/large.csv'),
+                '\ufeffid,label,amount\n' + '1,fixture_progressive_sample,7\n'.repeat(400_000));
             const previousSamples = (await command('probe')).provisionalSnapshots;
             await command('analyze', { sample: 'large.csv' });
             probe = await waitFor('an early provisional preview', async () => {

@@ -1199,6 +1199,36 @@ test('Use workspace folder opens a single root directly and prompts for multiple
     }
 });
 
+test('browsing for a replacement leaves the current source and result tab unchanged', async () => {
+    const record = recorder();
+    const azure = new AzureBrowser({
+        authentication: new MicrosoftAuthentication(async () => undefined),
+    });
+    const ui = controller(record, { azure });
+    try {
+        await ui.loadDirectory(FIXTURES);
+        await settle();
+        await ui.handle({ type: 'setTab', tab: 'schema' });
+        const before = snapshot(record);
+        await ui.handle({ type: 'openAzureBrowser', preserveSource: true });
+        assert.equal(snapshot(record).azure.open, true);
+        await ui.handle({
+            type: 'azureBrowserOpenPublicContainer', preserveSource: true, url: 'https://example.test/no', prefix: '',
+        });
+        assert.equal(snapshot(record).azure.errorKind !== null, true);
+        await ui.handle({ type: 'azureBrowserClose' });
+        const after = snapshot(record);
+        assert.equal(after.azure.open, false);
+        for (const key of ['sourceMode', 'sourceLabel', 'locationTitle', 'files', 'selectedFileId', 'activeTab'] as const) {
+            assert.deepEqual(after[key], before[key], key);
+        }
+        assert.equal(record.dialogs.length, 0);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
 test('returning from Azure restores the retained folder without a picker', async () => {
     const record = recorder();
     const azure = new AzureBrowser({
@@ -1694,6 +1724,45 @@ test('preview row counts are clamped to the allowed range', async () => {
 });
 
 // -- clipboard and export -----------------------------------------------------
+
+test('SQL source fields opt in to generator escaping and leave default SQL unchanged when cleared', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        await ui.loadFiles([path.join(FIXTURES, 'sample.csv')]);
+        const baseline = snapshot(record).statements;
+        assert.ok(baseline);
+        const url = "abs://samples@sqlfdtdemo.blob.core.windows.net/test's;[tag]--/sample.csv";
+        const name = "Report's [2026];--";
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: name });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: url });
+        const rendered = snapshot(record).statements;
+        assert.ok(rendered);
+        assert.ok(rendered.openrowset.includes("'Report''s [2026];--'"));
+        assert.ok(rendered.create_external_table.includes("[Report's [2026]];--]"));
+        const visible = rendered.create_table + rendered.openrowset;
+        assert.ok(visible.includes("test''s;[tag]--"));
+        assert.equal(rendered.credential_setup, baseline.credential_setup);
+        await ui.handle({ type: 'copyStatement', kind: 'openrowset' });
+        await ui.handle({ type: 'openStatementInEditor', kind: 'openrowset' });
+        assert.equal(record.clipboard.at(-1), rendered.openrowset);
+        assert.equal(record.untitled.at(-1)?.content, rendered.openrowset);
+        assert.equal(snapshot(record).previewSqlTypes.id, 'INT');
+        assert.match(baseline.create_table, /\[id\]\s+INT\b/i);
+
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: 'line\nbreak' });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: `${url}?query=value` });
+        assert.match(snapshot(record).sqlSource.nameError, /line breaks/);
+        assert.match(snapshot(record).sqlSource.urlError, /query string/);
+        assert.deepEqual(snapshot(record).statements, baseline, 'invalid inputs restore baseline bytes');
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: '' });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: '' });
+        assert.deepEqual(snapshot(record).statements, baseline, 'explicitly cleared fields restore baseline bytes');
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
 
 test('copy and open use the host, not a browser API', async () => {
     const record = recorder();

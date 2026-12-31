@@ -3,11 +3,11 @@
 Each analyzed file gets its own tabs:
 
 - **Preview** — real rows read from the file.
-- **Metadata** — detected types, precision, nullability, encoding, collation.
+- **File details** in Schema — detected metadata such as encoding and column count.
 - **Schema** — source types and recommended, editable SQL types.
-- **CREATE TABLE**, **BULK INSERT**, **OPENROWSET**, **EXT TABLE** — generated
+- **SQL** — choose CREATE TABLE, BULK INSERT, OPENROWSET, External table, or File format for generated
   scripts for the selected platform.
-- **Storage SQL** — a goal-first source and SQL runtime access workflow with
+- **Storage setup** — a goal-first source and SQL runtime access workflow with
   explicit blocked, template, and ready states.
 
 The **Target platform** selector defaults to **Azure SQL Database** and also

@@ -79,7 +79,9 @@ import {
     type AppStateSnapshot,
     type WebviewRequest,
 } from '../protocol';
-import { resolveDocumentationUrl } from '../documentation';
+import { resolveDocumentationUrl, statementDocumentation } from '../documentation';
+import { identifierPreservesName, MAX_IDENTIFIER_LENGTH } from '../native/sql/escaping';
+import { tableColumnTypes } from '../native/sql/generator';
 import { createSerialQueue, redact } from '../util';
 import type { UiHost } from './host';
 import { AzureBrowser } from '../azure/browser';
@@ -118,6 +120,31 @@ export const MAX_EXPORT_FILES = 100;
 export const REGENERATE_DEBOUNCE_MS = 180;
 
 const LAST_LOCAL_DIRECTORY = 'lastLocalDirectory';
+const SQL_SOURCE_PREFERENCE = 'sqlStatementSource';
+const SQL_VIEW_KINDS = ['create_table', 'bulk_insert', 'openrowset', 'create_external_table', 'external_file_format'] as const;
+
+function validateSqlSource(field: 'name' | 'url', value: string): { value: string; error: string } {
+    if (!identifierPreservesName(value)) {
+        return { value: '', error: 'Do not use line breaks or control characters.' };
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return { value: '', error: '' };
+    }
+    if (field === 'name') {
+        return trimmed.length <= MAX_IDENTIFIER_LENGTH
+            ? { value: trimmed, error: '' }
+            : { value: '', error: 'Use a data source name of at most 128 characters.' };
+    }
+    try {
+        const location = knownStorageLocation(trimmed);
+        return location.removedSuffix
+            ? { value: '', error: 'Enter a storage location without a query string or fragment.' }
+            : { value: location.storageUrl, error: '' };
+    } catch (error) {
+        return { value: '', error: redact(describeError(error)) };
+    }
+}
 
 export interface ControllerDeps {
     readonly service?: NativeAnalysisService;
@@ -384,8 +411,17 @@ export class UiController {
         this.service = deps.service ?? nativeAnalysisService;
         this.azure = deps.azure;
         this.store.setWorkspaceFolders(this.host.workspaceFolders());
+        const savedSqlSource = this.host.getPreference<{ name?: string; url?: string }>(
+            SQL_SOURCE_PREFERENCE, {}, 'workspace',
+        );
         this.store.update({
             formats: this.service.listFormats(),
+            sqlSource: {
+                name: validateSqlSource('name', savedSqlSource.name ?? '').value,
+                url: validateSqlSource('url', savedSqlSource.url ?? '').value,
+                nameError: '',
+                urlError: '',
+            },
         });
         this.loadImportProfiles();
         this.generateNow();
@@ -539,12 +575,16 @@ export class UiController {
             case 'useWorkspaceFolder':
                 return this.useWorkspaceFolder();
             case 'openAzureBrowser':
-                this.activateAzureSource();
+                if (!request.preserveSource) {
+                    this.activateAzureSource();
+                }
                 return this.runAzure(() => this.requireAzure().open());
             case 'azureBrowserConnect':
                 return this.runAzure(() => this.requireAzure().connect());
             case 'azureBrowserOpenPublicContainer':
-                this.activateAzureSource();
+                if (!request.preserveSource) {
+                    this.activateAzureSource();
+                }
                 return this.runAzure(() =>
                     this.requireAzure().openPublicContainer(request.url, request.prefix),
                 );
@@ -648,6 +688,21 @@ export class UiController {
                     error: null,
                 });
                 this.generateNow();
+                return;
+            }
+            case 'setSqlSource': {
+                const { field } = request;
+                const result = validateSqlSource(field, request.value);
+                const source = {
+                    ...this.store.state.sqlSource,
+                    [field]: result.value,
+                    [field === 'name' ? 'nameError' : 'urlError']: result.error,
+                };
+                this.store.update({ sqlSource: source });
+                this.generateNow();
+                await this.host.setPreference(
+                    SQL_SOURCE_PREFERENCE, { name: source.name, url: source.url }, 'workspace',
+                );
                 return;
             }
             case 'setStorageUrl': {
@@ -1082,7 +1137,6 @@ export class UiController {
             this.store.update({ azure: azure.snapshot, error: 'Select a file from a successful Azure listing first.' });
             return;
         }
-        this.activateAzureSource();
         const location = knownStorageLocation(selection.url);
         const dataSourceType = normalizeDataSourceType(
             location.dataSourceType,
@@ -1096,6 +1150,9 @@ export class UiController {
             });
             return;
         }
+        const browser = azure.snapshot;
+        const selectedName = browser.entries.find((entry) => entry.id === browser.selectedEntryId)?.name;
+        this.activateAzureSource();
         const authMethod = selection.access === 'public' ? 'public' : normalizeGuidedAuthMethod(
             this.store.state.authMethod === 'public'
                 ? null
@@ -1115,6 +1172,7 @@ export class UiController {
             azure: azure.snapshot,
             activeTab: 'credential_setup',
             sourceKind: 'azure',
+            locationLabel: selectedName ?? null,
             storageUrl: location.storageUrl,
             azureFolderPreview: null,
             metadata: null,
@@ -1150,7 +1208,6 @@ export class UiController {
             return;
         }
         const snapshot = azure.snapshot;
-        this.activateAzureSource();
         const location = knownStorageLocation(selection.url);
         const dataSourceType = normalizeDataSourceType(
             location.dataSourceType,
@@ -1164,6 +1221,7 @@ export class UiController {
             });
             return;
         }
+        this.activateAzureSource();
         const authMethod = selection.access === 'public' ? 'public' : normalizeGuidedAuthMethod(
             this.store.state.authMethod === 'public'
                 ? null
@@ -1193,6 +1251,7 @@ export class UiController {
             fileFilter: '',
             selectedFileId: null,
             sourceLabel: label,
+            locationLabel: label || null,
             metadata: null,
             preview: null,
             statements: null,
@@ -2189,19 +2248,17 @@ export class UiController {
             Object.keys(state.parserOverrides).length > 0
                 ? { ...state.parserOverrides }
                 : undefined;
+        const typedMetadata = { ...metadata, sql_type_overrides: { ...state.columnOverrides } };
         const generated = this.service.generateStatements({
-            metadata: {
-                ...metadata,
-                sql_type_overrides: { ...state.columnOverrides },
-            },
+            metadata: typedMetadata,
             tableName: state.tableName || null,
             schemaName: state.schemaName || 'dbo',
-            dataSource: state.dataSource || 'MyDataSource',
+            dataSource: state.sqlSource.name || state.dataSource || 'MyDataSource',
             credentialName: state.credentialName || null,
             authMethod: state.authMethod || null,
             targetPlatform: state.platform,
-            storageUrl: state.storageUrl || null,
-            dataSourceType: state.dataSourceType,
+            storageUrl: state.sqlSource.url || state.storageUrl || null,
+            dataSourceType: state.sqlSource.url ? inferDataSourceType(state.sqlSource.url) ?? undefined : state.dataSourceType,
             formatName: state.formatName || null,
             parserOverrides,
         });
@@ -2228,7 +2285,12 @@ export class UiController {
                 ? this.storageGoalSql(metadata, credentialSetup, true)
                 : credentialSetup, metadata),
         };
-        this.store.update({ statements });
+        this.store.update({
+            statements,
+            previewSqlTypes: tableColumnTypes(typedMetadata, state.platform),
+            sqlDocumentation: Object.fromEntries(SQL_VIEW_KINDS.map((kind) =>
+                [kind, statementDocumentation(kind, state.platform)])),
+        });
     }
 
     private remoteSetupMetadata(): GeneratorMetadata | null {

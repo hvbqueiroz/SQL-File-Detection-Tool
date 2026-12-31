@@ -75,6 +75,10 @@ export const UI_TABS = [
     'external_file_format',
     'create_external_table',
     'credential_setup',
+    'copy_into',
+    'json_functions',
+    'for_json',
+    'best_practices',
 ] as const;
 
 export type UiTab = (typeof UI_TABS)[number];
@@ -117,10 +121,11 @@ export type WebviewRequest =
     | (Base & { readonly type: 'openFolderDialog' })
     | (Base & { readonly type: 'openFilesDialog' })
     | (Base & { readonly type: 'useWorkspaceFolder' })
-    | (Base & { readonly type: 'openAzureBrowser' })
+    | (Base & { readonly type: 'openAzureBrowser'; readonly preserveSource?: true })
     | (Base & { readonly type: 'azureBrowserConnect' })
     | (Base & {
           readonly type: 'azureBrowserOpenPublicContainer';
+          readonly preserveSource?: true;
           readonly url: string;
           readonly prefix: string;
       })
@@ -159,6 +164,7 @@ export type WebviewRequest =
     | (Base & { readonly type: 'setStorageGoal'; readonly value: StorageSetupGoal })
     | (Base & { readonly type: 'setAzureFolderFormat'; readonly value: string })
     | (Base & { readonly type: 'setStorageUrl'; readonly value: string })
+    | (Base & { readonly type: 'setSqlSource'; readonly field: 'name' | 'url'; readonly value: string })
     | (Base & {
           readonly type: 'setParserOverride';
           readonly fileId: string;
@@ -229,6 +235,9 @@ export interface AppStateSnapshot {
     readonly selectedFileId: string | null;
     readonly sourceLabel: string | null;
     readonly locationLabel: string | null;
+    readonly sqlSource: Readonly<{ name: string; url: string; nameError: string; urlError: string }>;
+    readonly previewSqlTypes: Readonly<Record<string, string>>;
+    readonly sqlDocumentation: Readonly<Partial<Record<StatementKind, AppStateSnapshot['quickAnalyze']['documentation']>>>;
     readonly locationTitle: string | null;
     readonly hasWorkspaceFolder: boolean;
     readonly metadata: FileMetadata | null;
@@ -428,7 +437,10 @@ const BUILDERS: Record<string, Builder> = {
     openFolderDialog: () => ({ type: 'openFolderDialog' }),
     openFilesDialog: () => ({ type: 'openFilesDialog' }),
     useWorkspaceFolder: () => ({ type: 'useWorkspaceFolder' }),
-    openAzureBrowser: () => ({ type: 'openAzureBrowser' }),
+    openAzureBrowser: (source) => ({
+        type: 'openAzureBrowser',
+        ...(source.preserveSource === true ? { preserveSource: true as const } : {}),
+    }),
     azureBrowserConnect: () => ({ type: 'azureBrowserConnect' }),
     azureBrowserOpenPublicContainer: (source) => {
         const url = text(source, 'url', MAX_PUBLIC_CONTAINER_URL_LENGTH);
@@ -440,7 +452,10 @@ const BUILDERS: Record<string, Builder> = {
         ) {
             return undefined;
         }
-        return { type: 'azureBrowserOpenPublicContainer', url, prefix };
+        return {
+            type: 'azureBrowserOpenPublicContainer', url, prefix,
+            ...(source.preserveSource === true ? { preserveSource: true as const } : {}),
+        };
     },
     azureBrowserRefresh: () => ({ type: 'azureBrowserRefresh' }),
     azureBrowserDisconnect: () => ({ type: 'azureBrowserDisconnect' }),
@@ -526,6 +541,11 @@ const BUILDERS: Record<string, Builder> = {
     setStorageUrl: (source) => {
         const value = text(source, 'value', MAX_URL_LENGTH);
         return value === undefined ? undefined : { type: 'setStorageUrl', value };
+    },
+    setSqlSource: (source) => {
+        const field = member(source, 'field', ['name', 'url'] as const);
+        const value = text(source, 'value', MAX_URL_LENGTH);
+        return field === undefined || value === undefined ? undefined : { type: 'setSqlSource', field, value };
     },
     setFormatName: (source) => objectNameRequest('setFormatName', source),
     setParserOverride: (source) => {
