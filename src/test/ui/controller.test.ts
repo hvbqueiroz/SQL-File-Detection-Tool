@@ -54,6 +54,8 @@ interface Recorder {
     readonly dialogs: OpenDialogOptions[];
     readonly downloadDir: string;
     dialogResult: readonly OpenDialogSelection[] | undefined;
+    workspaceChoice?: string;
+    readonly workspaceChoices: (readonly string[])[];
     saveResult: string | undefined;
     panelOpens: number;
     clock: number;
@@ -75,6 +77,7 @@ function recorder(options: { workspaceFolders?: string[] } = {}): Recorder {
         warnings: [],
         preferences: new Map<string, unknown>(),
         dialogs: [],
+        workspaceChoices: [],
         downloadDir,
         dialogResult: undefined,
         saveResult: undefined,
@@ -87,6 +90,10 @@ function recorder(options: { workspaceFolders?: string[] } = {}): Recorder {
         showOpenDialog: async (dialogOptions) => {
             state.dialogs.push(dialogOptions);
             return state.dialogResult;
+        },
+        pickWorkspaceFolder: async (choices) => {
+            state.workspaceChoices.push(choices);
+            return state.workspaceChoice;
         },
         copyToClipboard: async (text) => void state.clipboard.push(text),
         openUntitledDocument: async (content, languageId) =>
@@ -895,6 +902,18 @@ test('choosing a folder lists files and selects the first', async () => {
         assert.ok(state.files.length > 3, 'the fixture folder has several data files');
         assert.ok(state.selectedFileId);
         assert.ok(state.metadata);
+        assert.deepEqual(record.dialogs[0], {
+            files: false,
+            folders: true,
+            many: false,
+            title: 'Select a folder to analyze',
+            defaultPath: FIXTURES,
+        });
+        const other = state.files.find((file) => file.id !== state.selectedFileId);
+        assert.ok(other);
+        await ui.handle({ type: 'selectFile', fileId: other.id });
+        assert.equal(snapshot(record).locationLabel, path.basename(FIXTURES));
+        assert.equal(snapshot(record).locationTitle, FIXTURES);
         assert.ok(
             state.files.every((entry) => !entry.label.includes(path.sep)),
             'labels are names, not paths',
@@ -905,7 +924,7 @@ test('choosing a folder lists files and selects the first', async () => {
     }
 });
 
-test('Browse local accepts one or more files', async () => {
+test('Open files filters SQL-readable files and keeps the selected file set as the location', async () => {
     const record = recorder();
     const ui = controller(record);
     try {
@@ -913,7 +932,7 @@ test('Browse local accepts one or more files', async () => {
             { path: path.join(FIXTURES, 'employees.csv'), isDirectory: false },
             { path: path.join(FIXTURES, 'sample.csv'), isDirectory: false },
         ];
-        await ui.handle({ type: 'openLocalDialog' });
+        await ui.handle({ type: 'openFilesDialog' });
         await settle();
 
         const state = snapshot(record);
@@ -924,17 +943,23 @@ test('Browse local accepts one or more files', async () => {
         assert.ok(state.metadata);
         assert.deepEqual(record.dialogs[0], {
             files: true,
-            folders: true,
+            folders: false,
             many: true,
-            title: 'Select data files or a folder to analyze',
+            title: 'Select data files to analyze',
+            defaultPath: FIXTURES,
+            extensions: ['txt', 'dat', 'csv', 'tsv', 'parquet', 'snappy', 'json', 'jsonl', 'ndjson', 'orc', 'rc'],
         });
+        assert.equal(state.locationLabel, '2 files');
+        assert.equal(state.locationTitle, record.dialogResult.map((item) => item.path).join('\n'));
+        await ui.handle({ type: 'selectFile', fileId: state.files[1].id });
+        assert.equal(snapshot(record).locationTitle, state.locationTitle);
     } finally {
         await ui.dispose();
         cleanup(record);
     }
 });
 
-test('Browse local rejects mixed file and folder selections', async () => {
+test('Open folder rejects mixed file and folder selections', async () => {
     const record = recorder();
     const ui = controller(record);
     try {
@@ -942,9 +967,9 @@ test('Browse local rejects mixed file and folder selections', async () => {
             { path: FIXTURES, isDirectory: true },
             { path: path.join(FIXTURES, 'sample.csv'), isDirectory: false },
         ];
-        await ui.handle({ type: 'openLocalDialog' });
+        await ui.handle({ type: 'openFolderDialog' });
 
-        assert.match(snapshot(record).error ?? '', /one folder or one or more files/i);
+        assert.match(snapshot(record).error ?? '', /select one folder/i);
         assert.equal(snapshot(record).files.length, 0);
     } finally {
         await ui.dispose();
@@ -966,6 +991,7 @@ test('outside-workspace File location shows an abbreviated path', async () => {
             '.../private-folder-name/orders.csv',
         );
         assert.ok(!String(snapshot(record).locationLabel).includes(root));
+        assert.equal(snapshot(record).locationTitle, source);
     } finally {
         await ui.dispose();
         cleanup(record);
@@ -1081,21 +1107,92 @@ test('starting a folder scan clears the previous file result', { timeout: 10_000
     }
 });
 
-test('a cancelled picker still switches to the local source tab', async () => {
+test('Browse local switches to an empty local view without opening a picker', async () => {
     const record = recorder();
-    const ui = controller(record);
+    const azure = new AzureBrowser({
+        authentication: new MicrosoftAuthentication(async () => undefined),
+    });
+    const ui = controller(record, { azure });
     try {
-        record.dialogResult = undefined;
+        await ui.handle({ type: 'activateLocalSource' });
+        await ui.handle({ type: 'openAzureBrowser' });
         await ui.handle({ type: 'activateLocalSource' });
         await settle();
         assert.equal(snapshot(record).files.length, 0);
         assert.equal(snapshot(record).error, null);
         assert.equal(snapshot(record).sourceMode, 'local');
         assert.equal(snapshot(record).activeTab, 'preview');
-        assert.deepEqual(
-            record.dialogs.map((dialog) => [dialog.files, dialog.folders]),
-            [[true, true]],
-        );
+        assert.equal(record.dialogs.length, 0);
+        assert.equal(snapshot(record).azure.open, false);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('pickers start with no default outside a workspace, then use the persisted local directory', async () => {
+    const record = recorder({ workspaceFolders: [] });
+    const ui = controller(record);
+    try {
+        await ui.handle({ type: 'openFolderDialog' });
+        assert.equal(record.dialogs[0].defaultPath, undefined);
+        record.dialogResult = [{ path: path.join(FIXTURES, 'sample.csv'), isDirectory: false }];
+        await ui.handle({ type: 'openFilesDialog' });
+        const reopened = controller(record);
+        try {
+            record.dialogResult = undefined;
+            await reopened.handle({ type: 'openFolderDialog' });
+            assert.equal(record.dialogs[2].defaultPath, FIXTURES);
+        } finally {
+            await reopened.dispose();
+        }
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('cancelling either picker preserves the loaded source and Storage SQL setup', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        await ui.loadFiles([path.join(FIXTURES, 'sample.csv')]);
+        const storageUrl = 'https://example.blob.core.windows.net/samples/';
+        await ui.handle({ type: 'setStorageUrl', value: storageUrl });
+        await ui.handle({ type: 'setTab', tab: 'credential_setup' });
+        const before = snapshot(record);
+        assert.equal(before.storageUrl, storageUrl);
+        for (const type of ['openFolderDialog', 'openFilesDialog'] as const) {
+            await ui.handle({ type });
+            assert.equal(snapshot(record), before);
+        }
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('Use workspace folder opens a single root directly and prompts for multiple roots', async () => {
+    const folders = [FIXTURES];
+    const record = recorder({ workspaceFolders: folders });
+    const ui = controller(record);
+    try {
+        await ui.handle({ type: 'useWorkspaceFolder' });
+        assert.equal(snapshot(record).locationTitle, FIXTURES);
+        assert.equal(record.workspaceChoices.length, 0);
+        folders.push(DEMO);
+        const storageUrl = 'https://example.blob.core.windows.net/samples/';
+        await ui.handle({ type: 'setStorageUrl', value: storageUrl });
+        await ui.handle({ type: 'useWorkspaceFolder' });
+        assert.equal(snapshot(record).locationTitle, FIXTURES, 'cancel leaves the source in place');
+        assert.equal(snapshot(record).storageUrl, storageUrl, 'cancel leaves Storage SQL setup in place');
+        record.workspaceChoice = DEMO;
+        await ui.handle({ type: 'useWorkspaceFolder' });
+        assert.deepEqual(record.workspaceChoices, [[FIXTURES, DEMO], [FIXTURES, DEMO]]);
+        assert.equal(snapshot(record).locationTitle, DEMO);
+        assert.equal(record.dialogs.length, 0);
+        await ui.handle({ type: 'openFilesDialog' });
+        assert.equal(record.dialogs[0].defaultPath, DEMO);
     } finally {
         await ui.dispose();
         cleanup(record);
@@ -2101,7 +2198,7 @@ test('an obsolete file picker cannot replace a newer selected source', async () 
     record.host = { ...record.host, showOpenDialog: async () => picked.promise };
     const ui = controller(record);
     try {
-        const picker = ui.handle({ type: 'openLocalDialog' });
+        const picker = ui.handle({ type: 'openFilesDialog' });
         await ui.loadFiles([second]);
         picked.release([{ path: first, isDirectory: false }]);
         await picker;
@@ -2676,7 +2773,7 @@ test('no snapshot ever contains an absolute filesystem path', async () => {
         record.dialogResult = [{ path: FIXTURES, isDirectory: true }];
         await ui.handle({ type: 'openLocalDialog' });
         await settle();
-        const serialised = JSON.stringify(snapshot(record));
+        const serialised = JSON.stringify({ ...snapshot(record), locationTitle: null });
         assert.ok(!serialised.includes(FIXTURES.replace(/\\/g, '\\\\')), 'no workspace root');
         assert.ok(!serialised.includes(os.homedir().replace(/\\/g, '\\\\')), 'no home directory');
     } finally {

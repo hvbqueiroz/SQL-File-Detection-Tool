@@ -211,10 +211,11 @@ pushes a whole frozen snapshot to every attached surface. The sidebar and the
 editor panel are two views of one store, so they cannot diverge, and a surface
 that reconnects gets the current truth rather than a replayed diff.
 
-**Display labels, not paths.** `metadataForDisplay()` replaces `file_path` with
-a workspace-relative label before the metadata reaches a renderer. The real path
-stays host-side in `UiController.rawMetadata`, because `BULK INSERT` genuinely
-needs it. A test scans every snapshot in the controller suite for absolute paths.
+**Display labels and source tooltip.** `metadataForDisplay()` replaces `file_path`
+with a workspace-relative label before metadata reaches a renderer. The untouched
+metadata stays host-side in `UiController.rawMetadata` for `BULK INSERT`. The
+Explorer's **File location** tooltip shows the full path or paths of the local
+source the user opened. File-list entries still use labels and opaque IDs.
 
 ## Content Security Policy
 
@@ -259,13 +260,15 @@ included in renderer state, logs, URLs, or errors. Disconnect clears only the
 extension's in-memory state, requires another explicit Connect, and does not
 remove the user's Microsoft session from VS Code.
 
-**Browse local** and **Browse Azure** form one source tablist. Browse local
-accepts one folder or one or more files. Selecting it disconnects and closes the
-Azure browser, clears Azure-derived setup, and restores the retained Preview
-without opening the picker. The Explorer renders a safe workspace-relative
-**File location**; **Choose location** or **Change location** opens the picker.
-Selecting an already-listed local file performs the same transition. Explorer
-and editor context menus retain direct source analysis.
+**Browse local** and **Browse Azure** form one source tablist. Returning to local
+disconnects and closes the Azure browser, clears Azure-derived setup, and restores
+Preview without opening a picker. **Open folder** and **Open files** in the
+Explorer open separate native dialogs, starting at the last opened local
+directory or the first local workspace folder. Preview's empty state also offers
+these actions, **Use workspace folder** when available, and **Browse Azure**.
+**File location** describes the opened folder or file selection; choosing a listed
+file changes Preview but not the source location. Explorer and editor context
+menus retain direct source analysis.
 
 Opening **Browse Azure** never performs authentication or an ARM call. The
 browser starts in its signed-out state on each extension activation and begins

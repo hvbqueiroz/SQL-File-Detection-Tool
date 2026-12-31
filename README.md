@@ -592,17 +592,20 @@ credential/data-source setup, and known storage URLs remain available. Set
 Activity Bar instead. There is no loading state to wait through and nothing to install; see
 [Startup and analysis cost](#startup-and-analysis-cost) for the measurements.
 
-**Browse local** accepts one folder or one or more files. Folder selection scans
-the chosen folder and its immediate child folders only. Clicking a listed source
-analyzes it immediately and returns to Preview.
+Choose **Open folder…** to scan a folder or **Open files…** to select one or
+more data files. The pickers start at the last local directory you opened, or
+the first workspace folder on first use. When no source is loaded, Preview also
+offers **Use workspace folder** if one is open, and **Browse Azure**. Clicking a
+listed file analyzes it and returns to Preview.
 
 **Browse local** and **Browse Azure** are mutually exclusive source tabs.
 Switching from Azure to Browse local immediately disconnects the extension's
 Azure browser, clears Azure setup state, and restores the retained local Preview
-without opening another picker. The Explorer shows the current workspace-relative
-file location; use **Choose location** or **Change location** only when selecting
-a different folder or file set. Explorer and editor context menus remain
-available for analyzing a specific source.
+without opening a picker. The Explorer has compact **Open folder** and **Open
+files** buttons. **File location** shows the opened folder or file selection,
+not the file you're previewing; hover over it or expand **Show full paths** to
+see the full path or paths.
+Explorer and editor context menus remain available for analyzing a source.
 
 **Browse Azure** opens the integrated connection and Storage browser. Its
 **Connect to Azure** action explicitly opts into VS Code's built-in Microsoft

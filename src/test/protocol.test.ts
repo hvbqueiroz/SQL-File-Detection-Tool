@@ -78,7 +78,6 @@ test('unknown message types are dropped', () => {
         'azureListBlobs',
         'azureAnalyzeBlob',
         'openFileDialog',
-        'openFolderDialog',
         'analyzeCurrentFile',
         'readFile',
         'toString',
@@ -91,7 +90,7 @@ test('unknown message types are dropped', () => {
 });
 
 test('Browse local actions are explicit zero-field capabilities', () => {
-    for (const type of ['activateLocalSource', 'openLocalDialog'] as const) {
+    for (const type of ['activateLocalSource', 'openLocalDialog', 'openFolderDialog', 'openFilesDialog', 'useWorkspaceFolder'] as const) {
         assert.deepEqual(
             parseWebviewRequest({ type, path: 'must-be-dropped' }),
             { type },

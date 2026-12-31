@@ -127,7 +127,9 @@ test('the shell exposes the whole product workflow, not a launcher', () => {
     const html = render();
     for (const action of [
         'activateLocalSource',
-        'openLocalDialog',
+        'openFolderDialog',
+        'openFilesDialog',
+        'useWorkspaceFolder',
         'openAzureBrowser',
         'exportAllSql',
         'openInEditor',
@@ -227,11 +229,6 @@ test('Preview is primary and Storage SQL exposes readiness and runtime access', 
     assert.match(html, /<span class="toolbar-title">Source<\/span>/);
     assert.match(html, />Explorer</);
     assert.match(html, /Storage SQL/);
-    assert.match(html, /Select a file, folder, or URL to begin\./);
-    assert.match(
-        script,
-        /if \(!state\.selectedFileId && !\(state\.sourceMode === 'azure' && state\.metadata\)\)[\s\S]*Select a file, folder, or URL to begin\.[\s\S]*Preview rows/,
-    );
     assert.doesNotMatch(html, /Appearance|id="appearance"/);
     assert.doesNotMatch(script, /setPreference|density-compact/);
     assert.match(script, /label: 'EXT TABLE'/);
@@ -274,8 +271,9 @@ test('Preview is primary and Storage SQL exposes readiness and runtime access', 
     );
     assert.match(explorer, /File location/);
     assert.match(explorer, /id="source-label"/);
-    assert.match(explorer, /data-action="openLocalDialog">Choose location/);
-    assert.doesNotMatch(html, /class="source-actions"/);
+    assert.match(explorer, /data-action="openFolderDialog"[^>]+>Open folder</);
+    assert.match(explorer, /data-action="openFilesDialog"[^>]+>Open files</);
+    assert.doesNotMatch(explorer, /Choose a source to preview/);
 
     const toolbar = html.slice(
         html.indexOf('<div class="toolbar"'),
@@ -291,8 +289,26 @@ test('Preview is primary and Storage SQL exposes readiness and runtime access', 
     );
     assert.match(toolbar, /data-action="activateLocalSource">Browse local/);
     assert.doesNotMatch(toolbar, /Current file|analyzeCurrentFile/);
-    assert.equal((html.match(/data-action="openLocalDialog"/g) ?? []).length, 1);
-    assert.doesNotMatch(html, /openFileDialog|openFolderDialog|analyzeCurrentFile/);
+    assert.doesNotMatch(html, /openLocalDialog|analyzeCurrentFile/);
+});
+
+test('the local start state offers keyboard-reachable source actions on either surface', () => {
+    for (const surface of ['sidebar', 'panel'] as const) {
+        const html = render(surface);
+        const panel = html.slice(html.indexOf('id="panel"'), html.indexOf('</main>'));
+        assert.match(panel, /role="tabpanel"[^>]+aria-labelledby="tab-preview"/);
+        const start = panel.slice(panel.indexOf('id="local-start"'), panel.indexOf('id="panel-results"'));
+        assert.match(start, /Choose a source to preview data and generate SQL\./);
+        assert.deepEqual([...start.matchAll(/data-action="([^"]+)"/g)].map((match) => match[1]), [
+            'openFolderDialog', 'openFilesDialog', 'useWorkspaceFolder', 'openAzureBrowser',
+        ]);
+        assert.equal((start.match(/class="btn primary"/g) ?? []).length, 2);
+        assert.equal((start.match(/aria-label=/g) ?? []).length, 4);
+    }
+    assert.match(script, /byId\('start-workspace-folder'\)\.hidden = !state\.hasWorkspaceFolder/);
+    assert.match(script, /sourceLabel\.title = .*state\.locationTitle/);
+    assert.match(render(), /<summary>Show full paths<\/summary>/);
+    assert.match(styles, /:focus-visible\s*\{[^}]*--vscode-focusBorder/);
 });
 
 test('the shell has no trace of the removed server flow', () => {
@@ -417,14 +433,14 @@ test('the explorer gives the filename its own readable row', () => {
     assert.match(script, /name\.title = file\.label/);
 });
 
-test('the sidebar bounds its Explorer so result tabs stay in the first viewport', () => {
+test('the sidebar bounds and scrolls its Explorer without clipping actions', () => {
     assert.match(
         styles,
         /body\.surface-sidebar \.layout\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*visible/s,
     );
     assert.match(
         styles,
-        /body\.surface-sidebar \.file-pane\s*\{[^}]*min-height:\s*0[^}]*max-height:\s*min\(34vh, 320px\)/s,
+        /body\.surface-sidebar \.file-pane\s*\{[^}]*min-height:\s*0[^}]*max-height:\s*min\(34vh, 320px\)[^}]*overflow-y:\s*auto/s,
     );
     assert.match(
         styles,
@@ -440,7 +456,8 @@ test('the explorer offers a filter that narrows the listing', () => {
     assert.match(script, /fileFilter/);
     assert.match(script, /collapsedFolders:\s*Array\.from/);
     assert.match(script, /persistViewState\(\)/);
-    assert.match(script, /No files match this filter/);
+    assert.match(html, /No files match this filter/);
+    assert.match(script, /byId\('file-empty'\)\.hidden = state\.files\.length === 0 \|\| matches\.length > 0/);
 });
 
 test('the renderer keeps the keyboard workflow', () => {

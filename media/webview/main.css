@@ -358,7 +358,7 @@ body.surface-sidebar .file-pane {
   max-height: min(34vh, 320px);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow-y: auto;
   border-right: 0;
   border-bottom: 1px solid var(--vscode-panel-border, transparent);
 }
@@ -388,14 +388,11 @@ body.surface-sidebar .file-list {
 
 .source-location-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 4px 8px;
-  align-items: center;
+  gap: 4px;
   margin-top: 6px;
 }
 
 .source-location-label {
-  grid-column: 1 / -1;
   color: var(--vscode-descriptionForeground);
   font-size: 0.78em;
   font-weight: 600;
@@ -406,7 +403,19 @@ body.surface-sidebar .file-list {
   margin: 0;
 }
 
-.source-location-row .btn {
+.explorer-source-actions,
+.start-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.explorer-source-actions {
+  margin-top: 6px;
+}
+
+.explorer-source-actions .btn,
+button.explorer-source-actions {
   padding: 2px 6px;
   white-space: nowrap;
 }
@@ -416,6 +425,15 @@ body.surface-sidebar .file-list {
   color: var(--vscode-descriptionForeground);
   margin: 3px 0 0;
   overflow-wrap: anywhere;
+}
+
+.source-paths {
+  margin-top: 6px;
+  font-size: 0.85em;
+}
+
+.source-paths .source {
+  white-space: pre-wrap;
 }
 
 .file-list {
@@ -498,11 +516,17 @@ body.surface-sidebar .file-list {
 }
 
 .start-state {
-  min-height: 420px;
+  min-height: 200px;
   display: grid;
+  align-content: center;
   place-items: center;
-  padding: 24px;
+  gap: 10px;
+  padding: 18px 10px;
   text-align: center;
+}
+
+.start-actions {
+  justify-content: center;
 }
 
 .start-state .empty {

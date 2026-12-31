@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [1.1.28] - 2026-12-30
+
+### Changed
+
+- Split **Open folder** and **Open files** into separate native pickers so
+  individual files can be picked on Windows and Linux. Pickers start at the last
+  opened local directory, or the first workspace folder.
+- **Browse local** no longer opens a dialog. The Preview start screen offers
+  both pickers, a workspace folder shortcut, and **Browse Azure**. The Explorer
+  shows the opened folder or file set rather than the file being previewed.
+
 ## [1.1.27] - 2026-12-30
 
 ### Fixed

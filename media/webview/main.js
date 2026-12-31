@@ -1013,17 +1013,18 @@
         const location = azureSource
             ? state.storageUrl
             : state.locationLabel || state.sourceLabel;
-        byId('source-label').textContent = location
-            || (azureSource ? 'No Azure source selected' : 'No local source selected');
-        const locationAction = byId('change-source-location');
-        locationAction.dataset.action = azureSource
-            ? 'openAzureBrowser'
-            : 'openLocalDialog';
-        locationAction.textContent = azureSource
-            ? 'Change Azure selection'
-            : location
-                ? 'Change location'
-                : 'Choose location';
+        const sourceLabel = byId('source-label');
+        sourceLabel.textContent = location || (azureSource ? 'No Azure source selected' : 'None');
+        sourceLabel.title = azureSource ? '' : state.locationTitle || '';
+        byId('explorer-local-actions').hidden = azureSource;
+        byId('explorer-azure-action').hidden = !azureSource;
+        const pathDetails = byId('source-paths');
+        const pathText = byId('source-path-text');
+        pathDetails.hidden = !sourceLabel.title;
+        if (pathText.textContent !== sourceLabel.title) {
+            pathDetails.open = false;
+            pathText.textContent = sourceLabel.title;
+        }
 
         // A new source starts with a clean filter: a leftover query that hides
         // every file in a folder the user just chose reads as "nothing found".
@@ -1050,16 +1051,7 @@
               })
             : state.files;
 
-        const empty = byId('file-empty');
-        if (state.files.length === 0) {
-            empty.hidden = false;
-            empty.textContent = 'Select a file, folder, or URL to begin.';
-        } else if (matches.length === 0) {
-            empty.hidden = false;
-            empty.textContent = 'No files match this filter.';
-        } else {
-            empty.hidden = true;
-        }
+        byId('file-empty').hidden = state.files.length === 0 || matches.length > 0;
 
         function treeNode() {
             return { folders: new Map(), files: [] };
@@ -1194,6 +1186,8 @@
             const button = template('tpl-tab');
             button.textContent = tab.label;
             button.dataset.tab = tab.id;
+            button.id = 'tab-' + tab.id;
+            button.setAttribute('aria-controls', 'panel');
             const selected = tab.id === state.activeTab;
             button.setAttribute('aria-selected', selected ? 'true' : 'false');
             button.tabIndex = selected ? 0 : -1;
@@ -1345,14 +1339,15 @@
             return;
         }
         if (!state.selectedFileId && !(state.sourceMode === 'azure' && state.metadata)) {
-            const start = element('div', 'start-state');
-            start.appendChild(
-                element('p', 'empty', 'Select a file, folder, or URL to begin.'),
-            );
             if (state.remoteAnalyzable) {
+                const start = element('div', 'start-state');
                 start.appendChild(renderAnalyzeRemoteAction());
+                container.appendChild(start);
+            } else if (!state.busy) {
+                container.appendChild(element('p', 'empty', state.sourceMode === 'azure'
+                    ? 'Select an Azure source to begin.'
+                    : 'No data file is available to preview.'));
             }
-            container.appendChild(start);
             return;
         }
 
@@ -2194,7 +2189,12 @@
     }
 
     function renderPanel() {
-        const panel = byId('panel');
+        const panel = byId('panel-results');
+        const tab = state.activeTab;
+        const showLocalStart = tab === 'preview' && state.sourceMode === 'local' && !state.sourceLabel;
+        byId('local-start').hidden = !showLocalStart;
+        byId('start-workspace-folder').hidden = !state.hasWorkspaceFolder;
+        byId('panel').setAttribute('aria-labelledby', 'tab-' + tab);
         const parser = panel.querySelector('.parser-settings');
         if (parser) {
             parserSettingsOpen = parser.open;
@@ -2214,7 +2214,9 @@
             panel.appendChild(element('p', 'notice', 'Sampled schema — the full source has not been verified.'));
         }
         renderFileSettings(panel);
-        const tab = state.activeTab;
+        if (showLocalStart) {
+            return;
+        }
         if (tab === 'metadata') {
             renderMetadata(panel);
         } else if (tab === 'preview') {
@@ -2233,6 +2235,8 @@
             return;
         }
         const focus = captureFocus();
+        const start = byId('local-start');
+        const focusWasInStart = start.contains(document.activeElement);
         renderHeader();
         renderStatus();
         renderAzureBrowser();
@@ -2240,6 +2244,12 @@
         renderTabs();
         renderPanel();
         restoreFocus(focus);
+        if (focusWasInStart && start.hidden) {
+            const target = state.sourceMode === 'azure'
+                ? document.querySelector('[data-source-mode="azure"]')
+                : byId('panel');
+            target.focus({ preventScroll: true });
+        }
         if (focusSourceTabAfterClose && !state.azure.open) {
             focusSourceTabAfterClose = false;
             const activeSource = document.querySelector(

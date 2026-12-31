@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 1.1.28
+
+### Changed
+
+- Open folders or individual files with separate buttons in the Explorer and
+  on the start screen. The start screen also lets you use your workspace folder
+  or browse Azure. Switching to **Browse local** no longer opens a picker.
+- Pickers remember your last local directory, and **File location** shows what
+  you opened, with full paths on hover.
+
 ## 1.1.27
 
 ### Fixed

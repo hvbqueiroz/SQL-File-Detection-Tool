@@ -436,7 +436,7 @@ async function main() {
         hasPreviewRows: Boolean(document.querySelector('[data-edit="previewRows"]')),
     }));
     if (
-        startState.message !== 'Select a file, folder, or URL to begin.'
+        startState.message !== 'Choose a source to preview data and generate SQL.'
         || startState.hasPreviewRows
     ) {
         await browser.close();

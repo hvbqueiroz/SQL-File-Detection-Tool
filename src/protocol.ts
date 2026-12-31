@@ -114,6 +114,9 @@ export type WebviewRequest =
     | (Base & { readonly type: 'selectFile'; readonly fileId: string })
     | (Base & { readonly type: 'activateLocalSource' })
     | (Base & { readonly type: 'openLocalDialog' })
+    | (Base & { readonly type: 'openFolderDialog' })
+    | (Base & { readonly type: 'openFilesDialog' })
+    | (Base & { readonly type: 'useWorkspaceFolder' })
     | (Base & { readonly type: 'openAzureBrowser' })
     | (Base & { readonly type: 'azureBrowserConnect' })
     | (Base & {
@@ -226,6 +229,8 @@ export interface AppStateSnapshot {
     readonly selectedFileId: string | null;
     readonly sourceLabel: string | null;
     readonly locationLabel: string | null;
+    readonly locationTitle: string | null;
+    readonly hasWorkspaceFolder: boolean;
     readonly metadata: FileMetadata | null;
     readonly preview: PreviewResult | null;
     readonly statements: Readonly<Record<string, string>> | null;
@@ -420,6 +425,9 @@ const BUILDERS: Record<string, Builder> = {
     dismissNotice: () => ({ type: 'dismissNotice' }),
     activateLocalSource: () => ({ type: 'activateLocalSource' }),
     openLocalDialog: () => ({ type: 'openLocalDialog' }),
+    openFolderDialog: () => ({ type: 'openFolderDialog' }),
+    openFilesDialog: () => ({ type: 'openFilesDialog' }),
+    useWorkspaceFolder: () => ({ type: 'useWorkspaceFolder' }),
     openAzureBrowser: () => ({ type: 'openAzureBrowser' }),
     azureBrowserConnect: () => ({ type: 'azureBrowserConnect' }),
     azureBrowserOpenPublicContainer: (source) => {

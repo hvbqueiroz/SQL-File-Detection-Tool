@@ -426,6 +426,16 @@ async function smoke(options) {
             throw new Error('Intentional smoke failure after activation (cleanup regression)');
         }
 
+        const localStart = ui.locator('#local-start');
+        await localStart.waitFor({ state: 'visible' });
+        assert.equal(await localStart.getByRole('button').count(), 4);
+        assert.equal(await ui.locator('#explorer-local-actions').getByRole('button').count(), 2);
+        await ui.locator('[data-source-mode="local"]').press('Enter');
+        await localStart.getByRole('button', { name: 'Use workspace folder as the source' }).click();
+        await localStart.waitFor({ state: 'hidden' });
+        assert.equal(await ui.locator('#source-label').getAttribute('title'), path.join(root, 'workspace'));
+        report.checks.push('Local start actions render, switching to Browse local stays non-modal, and the workspace shortcut opens the selected root');
+
         await ui.locator('[data-source-mode="local"]').focus();
         await ui.locator('[data-source-mode="local"]').press('ArrowRight');
         await ui.locator('[data-source-mode="azure"]').press('Enter');

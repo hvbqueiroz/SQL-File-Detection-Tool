@@ -18,6 +18,8 @@ export interface OpenDialogOptions {
     readonly folders: boolean;
     readonly many: boolean;
     readonly title: string;
+    readonly defaultPath?: string;
+    readonly extensions?: readonly string[];
 }
 
 export interface OpenDialogSelection {
@@ -34,6 +36,7 @@ export interface UiHost {
     showOpenDialog(
         options: OpenDialogOptions,
     ): Promise<readonly OpenDialogSelection[] | undefined>;
+    pickWorkspaceFolder(folders: readonly string[]): Promise<string | undefined>;
 
     copyToClipboard(text: string): Promise<void>;
     openUntitledDocument(content: string, languageId: string): Promise<void>;
