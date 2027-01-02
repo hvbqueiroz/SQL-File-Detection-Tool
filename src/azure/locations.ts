@@ -70,6 +70,7 @@ function decodePath(value: string): string {
 export function parsePublicContainerUrl(
     value: string,
     folderPrefix = '',
+    prefixEncoding: 'encoded' | 'decoded' = 'encoded',
 ): PublicContainerLocation {
     if (
         value.length === 0
@@ -99,7 +100,7 @@ export function parsePublicContainerUrl(
         throw invalidLocation();
     }
     const urlPrefix = decodePath(segments.join('/'));
-    const extraPrefix = decodePath(folderPrefix);
+    const extraPrefix = prefixEncoding === 'decoded' ? folderPrefix : decodePath(folderPrefix);
     if (!validBlobPath(urlPrefix) || !validBlobPath(extraPrefix)) {
         throw invalidLocation();
     }

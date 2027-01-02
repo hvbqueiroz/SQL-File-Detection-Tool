@@ -64,6 +64,8 @@ export interface AzureStorageSelection {
     readonly access: 'authenticated' | 'public';
 }
 
+export type AzureContainerPublicAccess = 'Container' | 'Blob';
+
 interface AzureBrowserCommonState {
     readonly open: boolean;
     readonly phase: AzureBrowserPhase;
@@ -79,6 +81,7 @@ interface AzureBrowserCommonState {
     readonly selectedEntryId: string | null;
     readonly hasMore: boolean;
     readonly errorKind: AzureBrowserErrorKind | null;
+    readonly containerPublicAccess: AzureContainerPublicAccess | null;
     readonly message: string | null;
 }
 
@@ -104,5 +107,6 @@ export const CLOSED_AZURE_BROWSER_STATE: AzureBrowserState = Object.freeze({
     selectedEntryId: null,
     hasMore: false,
     errorKind: null,
+    containerPublicAccess: null,
     message: null,
 });

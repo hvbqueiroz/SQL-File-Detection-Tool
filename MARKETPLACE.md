@@ -15,7 +15,7 @@ Preview data files and generate platform-aware T-SQL without leaving VS Code.
 **Topics:** ETL · Data Engineering · Bulk Loading · Data Virtualization ·
 PolyBase
 
-![SQL File Detection Tool workflow](media/sql-file-detection-tool-walkthrough-1.1.15.gif)
+![Open a folder, preview SQL types, change the target platform, and read generated T-SQL](media/sql-file-detection-tool-walkthrough-1.1.32.gif)
 
 ## What it does
 
@@ -35,12 +35,12 @@ PolyBase
 ## Use it
 
 1. Open **SQL File Detection Tool** from the Activity Bar.
-2. Choose **Browse local** for one folder or one or more files, or choose
-  **Browse Azure**. Switching back to local disconnects the extension's Azure
-  browser and restores the retained location without opening another picker.
+2. Choose **Open folder…**, **Open files…**, or **More sources** to browse Azure.
+  If a workspace folder is open, choose **Use workspace folder** to scan it.
+  **Change > Return to local source** restores previously opened local data without a picker.
 3. Review the preview, schema mapping, and generated SQL tabs.
 
-For external storage, open **Storage SQL** and paste an `abs://`, `adls://`,
+For external storage, open **Storage setup** and paste an `abs://`, `adls://`,
 or `abfss://` URL. Pasting a URL does not sign in to storage or collect secrets;
 authenticated browsing begins only after **Connect to Azure** is selected.
 

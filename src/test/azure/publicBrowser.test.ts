@@ -308,6 +308,7 @@ test('controller hands off host-owned public access, not renderer claims or stal
     const host: UiHost = {
         version: '1.1.16', workspaceFolders: () => [],
         showOpenDialog: async () => undefined,
+        pickWorkspaceFolder: async () => undefined,
         copyToClipboard: async () => undefined,
         openUntitledDocument: async () => undefined,
         openExternal: async () => true,

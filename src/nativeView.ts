@@ -17,6 +17,7 @@
  * happens only when the user asks for one.
  */
 
+import * as path from 'path';
 import * as vscode from 'vscode';
 
 import { AppStateStore } from './appState';
@@ -33,23 +34,6 @@ import { redact } from './util';
 
 export const SIDEBAR_VIEW_ID = 'sqlFileDetectionTool.sidebar';
 export const PANEL_VIEW_TYPE = 'sqlFileDetectionTool.panel';
-
-/** File dialog filters, kept in step with the native reader's formats. */
-const OPEN_FILTERS: Record<string, string[]> = {
-    'Data files': [
-        'csv',
-        'tsv',
-        'txt',
-        'dat',
-        'json',
-        'jsonl',
-        'ndjson',
-        'parquet',
-        'snappy',
-        'orc',
-        'rc',
-    ],
-};
 
 function webviewOptions(extensionUri: vscode.Uri): vscode.WebviewOptions {
     return {
@@ -104,7 +88,8 @@ class VsCodeUiHost implements UiHost {
             canSelectMany: options.many,
             openLabel: 'Analyze',
             title: options.title,
-            filters: options.files ? OPEN_FILTERS : undefined,
+            defaultUri: options.defaultPath ? vscode.Uri.file(options.defaultPath) : undefined,
+            filters: options.extensions ? { 'Data files': [...options.extensions] } : undefined,
         });
         if (!picked || picked.length === 0) {
             return undefined;
@@ -123,6 +108,14 @@ class VsCodeUiHost implements UiHost {
                     ((await vscode.workspace.fs.stat(uri)).type & vscode.FileType.Directory) !== 0,
             })),
         );
+    }
+
+    async pickWorkspaceFolder(folders: readonly string[]): Promise<string | undefined> {
+        const selected = await vscode.window.showQuickPick(
+            folders.map((folder) => ({ label: path.basename(folder) || folder, description: folder })),
+            { placeHolder: 'Select a workspace folder to analyze', matchOnDescription: true },
+        );
+        return selected?.description;
     }
 
     async copyToClipboard(text: string): Promise<void> {
@@ -173,12 +166,14 @@ class VsCodeUiHost implements UiHost {
         this.output.appendLine(redact(message));
     }
 
-    getPreference<T>(key: string, fallback: T): T {
-        return this.context.globalState.get<T>(`native.${key}`, fallback);
+    getPreference<T>(key: string, fallback: T, scope?: 'workspace'): T {
+        const state = scope === 'workspace' ? this.context.workspaceState : this.context.globalState;
+        return state.get<T>(`native.${key}`, fallback);
     }
 
-    async setPreference(key: string, value: unknown): Promise<void> {
-        await this.context.globalState.update(`native.${key}`, value);
+    async setPreference(key: string, value: unknown, scope?: 'workspace'): Promise<void> {
+        const state = scope === 'workspace' ? this.context.workspaceState : this.context.globalState;
+        await state.update(`native.${key}`, value);
     }
 
     async openPanel(): Promise<void> {

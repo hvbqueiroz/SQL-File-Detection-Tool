@@ -1021,6 +1021,51 @@ export interface ExternalTableOptions extends StatementOptions {
 }
 
 /** Generate a `CREATE EXTERNAL TABLE` statement (data virtualization). */
+function externalTableColumnMapping(metadata: GeneratorMetadata) {
+    const externalTypeOverrides: Record<string, string> = {};
+    const externalTypeMappingNotes: Record<string, string> = {};
+    const physicalTypes = metadata.parquet_physical_types ?? {};
+    const boundableExternalFileTypes = new Set(['parquet', 'delta', 'orc', 'rc']);
+    if (boundableExternalFileTypes.has(metadata.file_type ?? '') && Array.isArray(metadata.schema)) {
+        for (const [columnName, detectedType] of metadata.schema) {
+            if (Object.prototype.hasOwnProperty.call(metadata.sql_type_overrides ?? {}, columnName)) {
+                continue;
+            }
+            const physicalInt = String(physicalTypes[columnName]).toUpperCase() === 'INT64';
+            const detected = String(detectedType);
+            if (physicalInt && /^timestamp\[ns(?:,\s*tz=[^\]]+)?\]$/i.test(detected)) {
+                externalTypeOverrides[columnName] = 'BIGINT';
+                externalTypeMappingNotes[columnName] = 'Parquet TIMESTAMP(NANOS) physical INT64';
+                continue;
+            }
+            const zonedTimestamp = /^timestamp\[(s|ms|us),\s*tz=[^\]]+\]$/i.exec(detected);
+            if (physicalInt && zonedTimestamp) {
+                externalTypeOverrides[columnName] = mapTypeToSql(`timestamp[${zonedTimestamp[1]}]`);
+                externalTypeMappingNotes[columnName] = 'Parquet timezone timestamp physical INT64';
+            }
+            const inferred = columnSqlType(metadata, columnName, detectedType);
+            const bounded = externalTableRecommendedSqlType(metadata, columnName, detectedType);
+            if (inferred !== bounded) {
+                externalTypeOverrides[columnName] = bounded;
+                externalTypeMappingNotes[columnName] = `${inferred} bounded for external table; validate source width`;
+            }
+        }
+    }
+    const externalMetadata: GeneratorMetadata = Object.keys(externalTypeOverrides).length
+        ? { ...metadata, sql_type_overrides: { ...externalTypeOverrides, ...metadata.sql_type_overrides } }
+        : metadata;
+    return { externalMetadata, externalTypeMappingNotes, externalTypeOverrides };
+}
+
+/** Column types for the primary table DDL on the selected platform. */
+export function tableColumnTypes(metadata: GeneratorMetadata, platform: TargetPlatform): Readonly<Record<string, string>> {
+    const typed = !supports('create_table', platform) && supports('external_table', platform)
+        ? externalTableColumnMapping(metadata).externalMetadata
+        : metadata;
+    return Object.fromEntries((typed.schema ?? []).map(([name, type]) =>
+        [name, columnSqlType(typed, name, type)]));
+}
+
 export function generateExternalTable(
     metadata: GeneratorMetadata,
     options: ExternalTableOptions = {},
@@ -1127,61 +1172,7 @@ export function generateExternalTable(
     const schemaName = escapeIdentifier(options.schemaName ?? 'dbo');
     const dataSource = escapeIdentifier(options.dataSource || 'MyDataSource');
 
-    const externalTypeOverrides: Record<string, string> = {};
-    const externalTypeMappingNotes: Record<string, string> = {};
-    const physicalTypes = metadata.parquet_physical_types ?? {};
-    const boundableExternalFileTypes = new Set(['parquet', 'delta', 'orc', 'rc']);
-    if (boundableExternalFileTypes.has(metadata.file_type ?? '') && Array.isArray(metadata.schema)) {
-        for (const [columnName, detectedType] of metadata.schema) {
-            if (
-                !Object.prototype.hasOwnProperty.call(metadata.sql_type_overrides ?? {}, columnName)
-                && String(physicalTypes[columnName]).toUpperCase() === 'INT64'
-                && /^timestamp\[ns(?:,\s*tz=[^\]]+)?\]$/i.test(String(detectedType))
-            ) {
-                externalTypeOverrides[columnName] = 'BIGINT';
-                externalTypeMappingNotes[columnName] =
-                    'Parquet TIMESTAMP(NANOS) physical INT64';
-                continue;
-            }
-            const zonedTimestamp = /^timestamp\[(s|ms|us),\s*tz=[^\]]+\]$/i.exec(
-                String(detectedType),
-            );
-            if (
-                !Object.prototype.hasOwnProperty.call(metadata.sql_type_overrides ?? {}, columnName)
-                && String(physicalTypes[columnName]).toUpperCase() === 'INT64'
-                && zonedTimestamp
-            ) {
-                externalTypeOverrides[columnName] = mapTypeToSql(
-                    `timestamp[${zonedTimestamp[1]}]`,
-                );
-                externalTypeMappingNotes[columnName] =
-                    'Parquet timezone timestamp physical INT64';
-            }
-            if (!Object.prototype.hasOwnProperty.call(metadata.sql_type_overrides ?? {}, columnName)) {
-                const inferred = columnSqlType(metadata, columnName, detectedType);
-                const bounded = externalTableRecommendedSqlType(
-                    metadata,
-                    columnName,
-                    detectedType,
-                );
-                if (inferred !== bounded) {
-                    externalTypeOverrides[columnName] = bounded;
-                    externalTypeMappingNotes[columnName] =
-                        `${inferred} bounded for external table; validate source width`;
-                }
-            }
-        }
-    }
-    const externalMetadata: GeneratorMetadata =
-        Object.keys(externalTypeOverrides).length > 0
-            ? {
-                ...metadata,
-                sql_type_overrides: {
-                    ...externalTypeOverrides,
-                    ...(metadata.sql_type_overrides ?? {}),
-                },
-            }
-            : metadata;
+    const { externalMetadata, externalTypeMappingNotes, externalTypeOverrides } = externalTableColumnMapping(metadata);
 
     const externalSchema = Array.isArray(externalMetadata.schema)
         ? externalMetadata.schema

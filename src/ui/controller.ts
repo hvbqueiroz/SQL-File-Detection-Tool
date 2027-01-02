@@ -12,7 +12,8 @@
  *   * path containment, by refusing to accept a path from the renderer at all —
  *     only host-minted ids resolve, and each carries the root it is confined to;
  *   * the redaction boundary: nothing that reaches {@link AppStateStore} may be
- *     a token, a key, a SAS signature or an absolute filesystem path.
+ *     a token, a key or a SAS signature. Absolute paths for explicitly opened
+ *     local sources are shown only in the File location tooltip.
  *
  * It imports the native core only through `src/native/index.ts` and never
  * touches Python, `child_process`, a port or an HTTP server.
@@ -24,6 +25,7 @@ import {
     CancellationError,
     FileChangedError,
     SimpleCancellationTokenSource,
+    SQL_SOURCE_EXTENSIONS,
     assignExportTableNames,
     commonDirectory,
     createPrerequisiteLedger,
@@ -77,7 +79,9 @@ import {
     type AppStateSnapshot,
     type WebviewRequest,
 } from '../protocol';
-import { resolveDocumentationUrl } from '../documentation';
+import { resolveDocumentationUrl, statementDocumentation } from '../documentation';
+import { identifierPreservesName, MAX_IDENTIFIER_LENGTH } from '../native/sql/escaping';
+import { tableColumnTypes } from '../native/sql/generator';
 import { createSerialQueue, redact } from '../util';
 import type { UiHost } from './host';
 import { AzureBrowser } from '../azure/browser';
@@ -115,6 +119,45 @@ export const MAX_EXPORT_FILES = 100;
 /** How long to wait after the last keystroke before regenerating SQL. */
 export const REGENERATE_DEBOUNCE_MS = 180;
 
+const LAST_LOCAL_DIRECTORY = 'lastLocalDirectory';
+const SQL_SOURCE_PREFERENCE = 'sqlStatementSource';
+const SQL_VIEW_KINDS = ['create_table', 'bulk_insert', 'openrowset', 'create_external_table', 'external_file_format'] as const;
+
+function validateSqlSource(field: 'name' | 'url', value: string): { value: string; error: string } {
+    if (!identifierPreservesName(value)) {
+        return { value: '', error: 'Do not use line breaks or control characters.' };
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return { value: '', error: '' };
+    }
+    if (field === 'name') {
+        return trimmed.length <= MAX_IDENTIFIER_LENGTH
+            ? { value: trimmed, error: '' }
+            : { value: '', error: 'Use a data source name of at most 128 characters.' };
+    }
+    try {
+        const location = knownStorageLocation(trimmed);
+        return location.removedSuffix
+            ? { value: '', error: 'Enter a storage location without a query string or fragment.' }
+            : { value: location.storageUrl, error: '' };
+    } catch (error) {
+        return { value: '', error: redact(describeError(error)) };
+    }
+}
+
+function sqlStatementSource(state: AppStateSnapshot, dataSource: string): {
+    dataSource: string;
+    storageUrl: string;
+    dataSourceType: AppStateSnapshot['dataSourceType'] | undefined;
+} {
+    return {
+        dataSource: state.sqlSource.name || dataSource || 'MyDataSource',
+        storageUrl: state.sqlSource.url || state.storageUrl,
+        dataSourceType: state.sqlSource.url ? inferDataSourceType(state.sqlSource.url) ?? undefined : state.dataSourceType,
+    };
+}
+
 export interface ControllerDeps {
     readonly service?: NativeAnalysisService;
     readonly azure?: AzureBrowser;
@@ -141,6 +184,7 @@ type LocalSourceState = Pick<
     | 'selectedFileId'
     | 'sourceLabel'
     | 'locationLabel'
+    | 'locationTitle'
     | 'metadata'
     | 'preview'
     | 'tableName'
@@ -227,7 +271,7 @@ function localLocationLabel(
         const root = path.resolve(folder);
         const relative = path.relative(root, resolved);
         if (relative === '') {
-            return path.basename(root);
+            return path.basename(root) || path.parse(root).root;
         }
         if (
             !relative.startsWith(`..${path.sep}`)
@@ -238,7 +282,7 @@ function localLocationLabel(
         }
     }
     const parent = path.basename(path.dirname(resolved));
-    return parent ? `.../${parent}/${path.basename(resolved)}` : path.basename(resolved);
+    return parent ? `.../${parent}/${path.basename(resolved)}` : path.basename(resolved) || path.parse(resolved).root;
 }
 
 /** Platform-neutral SQL type recommendations shown in the schema editor. */
@@ -358,6 +402,7 @@ export class UiController {
     private exportProgress: string | null = null;
     private activeAnalysis: { readonly fileId: string; readonly generation: number; readonly label: string } | undefined;
     private generation = 0;
+    private localPickerGeneration = 0;
     private regenerateHandle: unknown;
     /** The untouched metadata, i.e. the copy that still has a real path. */
     private rawMetadata: FileMetadata | null = null;
@@ -378,8 +423,17 @@ export class UiController {
         this.service = deps.service ?? nativeAnalysisService;
         this.azure = deps.azure;
         this.store.setWorkspaceFolders(this.host.workspaceFolders());
+        const savedSqlSource = this.host.getPreference<{ name?: string; url?: string }>(
+            SQL_SOURCE_PREFERENCE, {}, 'workspace',
+        );
         this.store.update({
             formats: this.service.listFormats(),
+            sqlSource: {
+                name: validateSqlSource('name', savedSqlSource.name ?? '').value,
+                url: validateSqlSource('url', savedSqlSource.url ?? '').value,
+                nameError: '',
+                urlError: '',
+            },
         });
         this.loadImportProfiles();
         this.generateNow();
@@ -517,16 +571,32 @@ export class UiController {
             case 'selectFile':
                 return this.selectFile(request.fileId);
             case 'activateLocalSource':
-                return this.showLocalSource();
+                if (this.store.state.sourceMode !== 'local') {
+                    this.cancelActive();
+                    this.activateLocalSource();
+                } else if (this.store.state.activeTab !== 'preview') {
+                    this.store.update({ activeTab: 'preview' });
+                    await this.host.setPreference('activeTab', 'preview');
+                }
+                return;
             case 'openLocalDialog':
-                return this.browseLocal();
+            case 'openFolderDialog':
+                return this.browseLocal('folder');
+            case 'openFilesDialog':
+                return this.browseLocal('files');
+            case 'useWorkspaceFolder':
+                return this.useWorkspaceFolder();
             case 'openAzureBrowser':
-                this.activateAzureSource();
+                if (!request.preserveSource) {
+                    this.activateAzureSource();
+                }
                 return this.runAzure(() => this.requireAzure().open());
             case 'azureBrowserConnect':
                 return this.runAzure(() => this.requireAzure().connect());
             case 'azureBrowserOpenPublicContainer':
-                this.activateAzureSource();
+                if (!request.preserveSource) {
+                    this.activateAzureSource();
+                }
                 return this.runAzure(() =>
                     this.requireAzure().openPublicContainer(request.url, request.prefix),
                 );
@@ -546,6 +616,8 @@ export class UiController {
             }
             case 'azureBrowserRetry':
                 return this.runAzure(() => this.requireAzure().retry());
+            case 'azureBrowserBrowseAnonymously':
+                return this.runAzure(() => this.requireAzure().browseAnonymously());
             case 'azureBrowserSelectTenant':
                 return this.runAzure(() =>
                     this.requireAzure().selectTenant(request.tenantId),
@@ -632,12 +704,34 @@ export class UiController {
                 this.generateNow();
                 return;
             }
+            case 'setSqlSource': {
+                const { field } = request;
+                const result = validateSqlSource(field, request.value);
+                const source = {
+                    ...this.store.state.sqlSource,
+                    [field]: result.value,
+                    [field === 'name' ? 'nameError' : 'urlError']: result.error,
+                };
+                this.store.update({ sqlSource: source });
+                this.generateNow();
+                await this.host.setPreference(
+                    SQL_SOURCE_PREFERENCE, { name: source.name, url: source.url }, 'workspace',
+                );
+                return;
+            }
             case 'setStorageUrl': {
                 const value = request.value.trim();
                 if (!value) {
-                    this.discardRemoteCopy();
+                    if (this.store.state.sourceMode === 'azure') {
+                        this.activateLocalSource();
+                        this.store.update({ activeTab: 'credential_setup' });
+                        void this.host.setPreference('activeTab', 'credential_setup');
+                    } else {
+                        this.discardRemoteCopy();
+                    }
                     this.store.update({
                         storageUrl: '',
+                        sourceKind: 'local',
                         azureFolderPreview: null,
                         remoteSchema: null,
                         error: null,
@@ -1064,7 +1158,6 @@ export class UiController {
             this.store.update({ azure: azure.snapshot, error: 'Select a file from a successful Azure listing first.' });
             return;
         }
-        this.activateAzureSource();
         const location = knownStorageLocation(selection.url);
         const dataSourceType = normalizeDataSourceType(
             location.dataSourceType,
@@ -1078,6 +1171,9 @@ export class UiController {
             });
             return;
         }
+        const browser = azure.snapshot;
+        const selectedName = browser.entries.find((entry) => entry.id === browser.selectedEntryId)?.name;
+        this.activateAzureSource();
         const authMethod = selection.access === 'public' ? 'public' : normalizeGuidedAuthMethod(
             this.store.state.authMethod === 'public'
                 ? null
@@ -1097,6 +1193,7 @@ export class UiController {
             azure: azure.snapshot,
             activeTab: 'credential_setup',
             sourceKind: 'azure',
+            locationLabel: selectedName ?? null,
             storageUrl: location.storageUrl,
             azureFolderPreview: null,
             metadata: null,
@@ -1132,7 +1229,6 @@ export class UiController {
             return;
         }
         const snapshot = azure.snapshot;
-        this.activateAzureSource();
         const location = knownStorageLocation(selection.url);
         const dataSourceType = normalizeDataSourceType(
             location.dataSourceType,
@@ -1146,6 +1242,7 @@ export class UiController {
             });
             return;
         }
+        this.activateAzureSource();
         const authMethod = selection.access === 'public' ? 'public' : normalizeGuidedAuthMethod(
             this.store.state.authMethod === 'public'
                 ? null
@@ -1175,6 +1272,7 @@ export class UiController {
             fileFilter: '',
             selectedFileId: null,
             sourceLabel: label,
+            locationLabel: label || null,
             metadata: null,
             preview: null,
             statements: null,
@@ -1423,39 +1521,65 @@ export class UiController {
 
     // -- file selection ------------------------------------------------------
 
-    private async showLocalSource(): Promise<void> {
-        this.cancelActive();
-        this.activateLocalSource();
-        if (!this.store.state.sourceLabel && this.store.state.files.length === 0) {
-            await this.browseLocal();
+    private async browseLocal(kind: 'folder' | 'files'): Promise<void> {
+        const generation = this.generation;
+        const pickerGeneration = ++this.localPickerGeneration;
+        const folder = kind === 'folder';
+        const defaultPath = this.host.getPreference<string | undefined>(LAST_LOCAL_DIRECTORY, undefined)
+            ?? this.host.workspaceFolders()[0];
+        const picked = await this.host.showOpenDialog({
+            files: !folder,
+            folders: folder,
+            many: !folder,
+            title: folder ? 'Select a folder to analyze' : 'Select data files to analyze',
+            defaultPath,
+            ...(folder ? {} : { extensions: SQL_SOURCE_EXTENSIONS.map((extension) => extension.slice(1)) }),
+        });
+        if (!this.isCurrent(generation) || pickerGeneration !== this.localPickerGeneration
+            || !picked || picked.length === 0) {
+            return;
+        }
+        if ((folder && picked.length !== 1) || picked.some((item) => item.isDirectory !== folder)) {
+            this.store.update({ error: folder ? 'Select one folder.' : 'Select data files, not folders.' });
+            return;
+        }
+        if (folder) {
+            await this.analyzePath(picked[0].path, true);
+        } else {
+            const paths = picked.map((item) => item.path);
+            const first = paths.find(isSqlSourceFile);
+            if (!first) {
+                this.store.update({ error: 'Select at least one SQL-readable data file.' });
+                return;
+            }
+            await Promise.all([
+                this.loadFiles(paths),
+                this.rememberLocalDirectory(path.dirname(first)),
+            ]);
         }
     }
 
-    private async browseLocal(): Promise<void> {
-        this.cancelActive();
-        this.activateLocalSource();
+    private async useWorkspaceFolder(): Promise<void> {
+        const folders = this.host.workspaceFolders();
+        if (folders.length === 0) {
+            this.store.update({ error: 'No local workspace folder is open.' });
+            return;
+        }
         const generation = this.generation;
-        const picked = await this.host.showOpenDialog({
-            files: true,
-            folders: true,
-            many: true,
-            title: 'Select data files or a folder to analyze',
-        });
-        if (!this.isCurrent(generation) || !picked || picked.length === 0) {
-            return;
+        const pickerGeneration = ++this.localPickerGeneration;
+        const folder = folders.length === 1 ? folders[0] : await this.host.pickWorkspaceFolder(folders);
+        if (folder && this.isCurrent(generation) && pickerGeneration === this.localPickerGeneration) {
+            await this.analyzePath(folder, true);
         }
-        const folders = picked.filter((item) => item.isDirectory);
-        if (folders.length > 0) {
-            if (picked.length !== 1) {
-                this.store.update({
-                    error: 'Select one folder or one or more files, not both.',
-                });
-                return;
-            }
-            await this.loadDirectory(folders[0].path);
-            return;
+    }
+
+    private async rememberLocalDirectory(directory: string): Promise<void> {
+        try {
+            await this.host.setPreference(LAST_LOCAL_DIRECTORY, path.resolve(directory));
+        } catch (error) {
+            this.host.log(`Could not save the local picker location: ${redact(describeError(error))}`);
+            this.host.showWarning('The last local picker location could not be saved.');
         }
-        await this.loadFiles(picked.map((item) => item.path));
     }
 
     /**
@@ -1479,6 +1603,7 @@ export class UiController {
         this.store.update({
             sourceLabel: selectedLabel,
             locationLabel: selectedLabel,
+            locationTitle: path.resolve(directory),
             sourceKind: 'local',
             fileFilter: '',
             storageUrl: '',
@@ -1538,7 +1663,6 @@ export class UiController {
             if (first) {
                 await this.selectFile(first.id);
             } else {
-                this.store.clearSelection();
                 this.generateNow();
             }
         } catch (error) {
@@ -1606,9 +1730,10 @@ export class UiController {
                     : sharedFolder
                         ? `${sharedFolder} (${supportedPaths.length} files)`
                         : `${supportedPaths.length} selected files`,
-            locationLabel: label,
+            locationLabel: supportedPaths.length === 1 ? label : `${supportedPaths.length} files`,
+            locationTitle: supportedPaths.map((item) => path.resolve(item)).join('\n'),
             sourceKind: 'local',
-                    fileFilter: '',
+            fileFilter: '',
             storageUrl: '',
             azureFolderPreview: null,
             remoteSchema: null,
@@ -1669,7 +1794,6 @@ export class UiController {
             this.store.update({
                 ...settings,
                 selectedFileId: fileId,
-                locationLabel: localLocationLabel(file.absolutePath, this.host.workspaceFolders()),
                 activeTab: 'preview',
                 metadata: changed ? null : this.store.state.metadata,
                 preview: changed ? null : this.store.state.preview,
@@ -1713,6 +1837,7 @@ export class UiController {
                 ...snapshot.state,
                 ...(azure ? { azure: azure.snapshot } : {}),
                 sourceMode: 'local',
+                hasRetainedLocalSource: false,
                 activeTab: 'preview',
                 storageUrl,
                 azureFolderPreview: storageUrl ? snapshot.state.azureFolderPreview : null,
@@ -1730,7 +1855,7 @@ export class UiController {
             this.generateNow();
             return;
         }
-        if (this.store.state.files.length === 0) {
+        if (this.store.state.files.length === 0 && !this.store.state.sourceLabel) {
             this.rawMetadata = null;
             this.folderMetadata = [];
             this.store.clearSelection();
@@ -1739,6 +1864,7 @@ export class UiController {
         this.store.update({
             ...(azure ? { azure: azure.snapshot } : {}),
             sourceMode: 'local',
+            hasRetainedLocalSource: false,
             activeTab: 'preview',
             sourceKind: 'local',
             storageUrl: '',
@@ -1773,6 +1899,7 @@ export class UiController {
                 selectedFileId: state.selectedFileId,
                 sourceLabel: state.sourceLabel,
                 locationLabel: state.locationLabel,
+                locationTitle: state.locationTitle,
                 metadata: state.metadata,
                 preview: state.preview,
                 tableName: state.tableName,
@@ -1805,6 +1932,7 @@ export class UiController {
         this.store.clearSelection();
         this.store.update({
             sourceMode: 'azure',
+            hasRetainedLocalSource: Boolean(state.locationLabel || state.sourceLabel),
             activeTab: 'preview',
             fileFilter: '',
             sourceKind: 'azure',
@@ -2144,19 +2272,18 @@ export class UiController {
             Object.keys(state.parserOverrides).length > 0
                 ? { ...state.parserOverrides }
                 : undefined;
+        const typedMetadata = { ...metadata, sql_type_overrides: { ...state.columnOverrides } };
+        const source = sqlStatementSource(state, state.dataSource);
         const generated = this.service.generateStatements({
-            metadata: {
-                ...metadata,
-                sql_type_overrides: { ...state.columnOverrides },
-            },
+            metadata: typedMetadata,
             tableName: state.tableName || null,
             schemaName: state.schemaName || 'dbo',
-            dataSource: state.dataSource || 'MyDataSource',
+            dataSource: source.dataSource,
             credentialName: state.credentialName || null,
             authMethod: state.authMethod || null,
             targetPlatform: state.platform,
-            storageUrl: state.storageUrl || null,
-            dataSourceType: state.dataSourceType,
+            storageUrl: source.storageUrl || null,
+            dataSourceType: source.dataSourceType,
             formatName: state.formatName || null,
             parserOverrides,
         });
@@ -2183,7 +2310,12 @@ export class UiController {
                 ? this.storageGoalSql(metadata, credentialSetup, true)
                 : credentialSetup, metadata),
         };
-        this.store.update({ statements });
+        this.store.update({
+            statements,
+            previewSqlTypes: tableColumnTypes(typedMetadata, state.platform),
+            sqlDocumentation: Object.fromEntries(SQL_VIEW_KINDS.map((kind) =>
+                [kind, statementDocumentation(kind, state.platform)])),
+        });
     }
 
     private remoteSetupMetadata(): GeneratorMetadata | null {
@@ -2321,6 +2453,7 @@ export class UiController {
             return null;
         }
         const state = this.store.state;
+        const source = sqlStatementSource(state, state.dataSource);
         return this.service.generateCompleteDocument({
             metadata: {
                 ...metadata,
@@ -2328,12 +2461,12 @@ export class UiController {
             },
             tableName: state.tableName || null,
             schemaName: state.schemaName || 'dbo',
-            dataSource: state.dataSource || 'MyDataSource',
+            dataSource: source.dataSource,
             credentialName: state.credentialName || null,
             authMethod: state.authMethod || null,
             targetPlatform: state.platform,
-            storageUrl: state.storageUrl || null,
-            dataSourceType: state.dataSourceType,
+            storageUrl: source.storageUrl || null,
+            dataSourceType: source.dataSourceType,
             formatName: state.formatName || null,
             parserOverrides:
                 Object.keys(state.parserOverrides).length > 0
@@ -2594,22 +2727,26 @@ export class UiController {
             }
             plan.matched.missing.forEach((column) => missing.add(column));
             const settings = plan.matched.settings;
+            const source = sqlStatementSource(state, settings.dataSource);
+            const storageUrl = state.sqlSource.url && layoutFiles.length === 1
+                ? source.storageUrl
+                : noSharedLayout ? null : exportStorageUrl(source.storageUrl, plan.file, {
+                    selectedPath,
+                    isFolder: Boolean(state.sqlSource.url || state.azureFolderPreview),
+                    root: urlRoot ?? undefined,
+                });
             const result = deduplicateExportPrerequisites(this.service.generateCompleteDocument({
                 metadata: { ...plan.metadata, sql_type_overrides: { ...settings.columnOverrides } },
                 tableName: assigned.tableName,
                 schemaName,
-                dataSource: settings.dataSource || 'MyDataSource',
+                dataSource: source.dataSource,
                 credentialName: settings.credentialName || null,
                 formatName: settings.formatName || null,
                 parserOverrides: { ...settings.parserOverrides },
                 authMethod: state.authMethod || null,
                 targetPlatform: state.platform,
-                storageUrl: noSharedLayout ? null : exportStorageUrl(state.storageUrl, plan.file, {
-                    selectedPath,
-                    isFolder: state.azureFolderPreview !== null,
-                    root: urlRoot ?? undefined,
-                }),
-                dataSourceType: state.dataSourceType,
+                storageUrl,
+                dataSourceType: source.dataSourceType,
             }), ledger, label);
             if (result.conflicts.length > 0) {
                 prerequisiteConflicts.push(label);
@@ -2686,7 +2823,12 @@ export class UiController {
 
     /** Analyse an explicit path chosen outside the webview (a command). */
     async analyzePath(target: string, isDirectory: boolean): Promise<void> {
-        await (isDirectory ? this.loadDirectory(target) : this.loadFiles([target]));
+        await Promise.all([
+            isDirectory ? this.loadDirectory(target) : this.loadFiles([target]),
+            isDirectory || isSqlSourceFile(target)
+                ? this.rememberLocalDirectory(isDirectory ? target : path.dirname(target))
+                : undefined,
+        ]);
     }
 
     async dispose(): Promise<void> {

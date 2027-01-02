@@ -27,18 +27,26 @@
     const restored = vscode.getState();
     const restoredViewState = restored && typeof restored === 'object' ? restored : {};
 
-    /** Tabs in display order. Statement tabs appear only when they have text. */
     const TABS = [
-        { id: 'preview', label: 'Preview', always: true },
-        { id: 'metadata', label: 'Metadata', always: true },
-        { id: 'schema', label: 'Schema', always: true },
-        { id: 'create_table', label: 'CREATE TABLE' },
-        { id: 'bulk_insert', label: 'BULK INSERT' },
-        { id: 'openrowset', label: 'OPENROWSET' },
-        { id: 'create_external_table', label: 'EXT TABLE' },
-        { id: 'external_file_format', label: 'File format' },
-        { id: 'credential_setup', label: 'Storage SQL' },
+        { id: 'preview', label: 'Preview' },
+        { id: 'schema', label: 'Schema' },
+        { id: 'sql', label: 'SQL' },
+        { id: 'credential_setup', label: 'Storage setup' },
     ];
+    const SQL_KINDS = [
+        { id: 'create_table', label: 'Create table' },
+        { id: 'bulk_insert', label: 'Bulk insert' },
+        { id: 'openrowset', label: 'OPENROWSET' },
+        { id: 'create_external_table', label: 'External table' },
+        { id: 'external_file_format', label: 'File format' },
+    ];
+    const LEGACY_SQL_KINDS = new Map([
+        ['copy_into', 'openrowset'], ['json_functions', 'openrowset'],
+        ['for_json', 'openrowset'], ['best_practices', 'create_table'],
+    ]);
+    let lastSqlKind = restoredViewState.sqlKind || restoredViewState.activeTab || '';
+    let fileDetailsOpen = false;
+    const expandedSqlComments = new Set();
 
     const SUPPORT_LABEL = {
         supported: 'Fully analysed',
@@ -94,7 +102,11 @@
     let azureFormat = AZURE_FORMATS.includes(restoredViewState.azureFormat)
         ? restoredViewState.azureFormat
         : 'all';
-    let focusSourceTabAfterClose = false;
+    let azureReturnFocus = null;
+    let azureEntryFocus = null;
+    let azureView = null;
+    let renderingPanel = false;
+    const submittedSqlSource = new Map();
     let publicContainerFormOpen = false;
     let publicContainerUrlDraft = '';
     let publicContainerPrefixDraft = '';
@@ -126,6 +138,7 @@
 
     function persistViewState() {
         vscode.setState({
+            sqlKind: lastSqlKind,
             fileFilter: fileFilter,
             lastSourceLabel: lastSourceLabel,
             collapsedFolders: Array.from(collapsedFolders).slice(0, 200),
@@ -297,6 +310,15 @@
         return pendingEdits.has(key) ? pendingEdits.get(key) : fallback;
     }
 
+    function commitSqlSourceEdit(edit) {
+        if (pendingEdits.has(edit)) {
+            const value = pendingEdits.get(edit);
+            pendingEdits.delete(edit);
+            submittedSqlSource.set(edit, value);
+            post({ type: 'setSqlSource', field: edit.slice(4), value: value });
+        }
+    }
+
     function captureFocus() {
         const active = document.activeElement;
         if (!active || !active.dataset) {
@@ -360,13 +382,6 @@
 
     function renderHeader() {
         byId('app-version').textContent = state.version ? 'v' + state.version : '';
-
-        document.querySelectorAll('[data-source-mode]').forEach(function (button) {
-            const active = button.dataset.sourceMode === state.sourceMode;
-            button.setAttribute('aria-selected', active ? 'true' : 'false');
-            button.classList.toggle('active', active);
-            button.tabIndex = active ? 0 : -1;
-        });
 
         const platform = byId('platform');
         if (platform.options.length !== state.platforms.length) {
@@ -541,6 +556,7 @@
             type: 'azureBrowserOpenPublicContainer',
             url: url.value,
             prefix: prefix.value,
+            preserveSource: true,
         };
         publicContainerFormOpen = false;
         publicContainerUrlDraft = '';
@@ -552,21 +568,76 @@
         const browser = byId('azure-browser');
         const standard = byId('standard-layout');
         const azure = state.azure;
-        const publicMode = azure.mode === 'public';
+        const view = azureView || azure.mode;
+        const publicMode = view === 'public';
+        const hostPublicMode = azure.mode === 'public';
         browser.hidden = !azure.open;
         standard.hidden = azure.open;
+        byId('app-title').hidden = azure.open;
         if (!azure.open) {
-            publicContainerFormOpen = false;
-            publicContainerUrlDraft = '';
-            publicContainerPrefixDraft = '';
             return;
         }
+        const overflowOpen = Boolean(byId('azure-overflow')?.open);
         clear(browser);
 
-        if (azure.phase === 'signedOut') {
+        const bar = element('div', 'azure-browser-bar');
+        const back = actionButton('← Back', 'azureBrowserClose', 'btn subtle');
+        back.id = 'azure-back';
+        bar.appendChild(back);
+        const modes = element('div', 'azure-modes');
+        modes.setAttribute('role', 'group');
+        modes.setAttribute('aria-label', 'Azure browsing mode');
+        [['authenticated', 'Signed in'], ['public', 'Public container']].forEach(function ([mode, label]) {
+            const button = actionButton(label, 'switchAzureView', 'btn');
+            button.id = 'azure-mode-' + mode;
+            button.dataset.mode = mode;
+            button.setAttribute('aria-pressed', mode === view ? 'true' : 'false');
+            modes.appendChild(button);
+        });
+        bar.appendChild(modes);
+        const hasListing = publicMode === hostPublicMode && azure.phase !== 'signedOut'
+            && (!publicMode || azure.publicContainer);
+        if (hasListing) {
+            const overflow = element('details', 'action-menu azure-overflow');
+            overflow.id = 'azure-overflow';
+            overflow.open = overflowOpen;
+            const summary = element('summary', 'btn subtle', '⋯');
+            summary.id = 'azure-overflow-trigger';
+            summary.setAttribute('aria-label', 'Azure account details and actions');
+            overflow.appendChild(summary);
+            const actions = element('div', 'action-menu-items');
+            const account = publicMode ? azure.publicContainer.accountName : azure.identity?.label;
+            if (account) {
+                actions.appendChild(element('p', 'azure-account-details', account));
+            }
+            actions.appendChild(element('p', 'help', publicMode
+                ? 'Read-only listing · no anonymous account or container discovery'
+                : 'Azure public cloud · read-only browsing'));
+            const refresh = actionButton('Refresh', 'azureBrowserRefresh', 'btn');
+            refresh.disabled = azure.phase === 'loading';
+            actions.appendChild(refresh);
+            if (publicMode) {
+                actions.appendChild(actionButton('Change container', 'editPublicContainer', 'btn'));
+            } else {
+                actions.appendChild(actionButton('Connect to Azure', 'azureBrowserConnect', 'btn'));
+            }
+            actions.appendChild(actionButton('Disconnect', 'azureBrowserDisconnect', 'btn'));
+            overflow.appendChild(actions);
+            bar.appendChild(overflow);
+        }
+        browser.appendChild(bar);
+
+        if (publicMode && (publicContainerFormOpen || !hasListing)) {
+            browser.appendChild(publicContainerForm());
+            if (!hostPublicMode || !azure.errorKind) {
+                return;
+            }
+        }
+
+        if (!publicMode && (azure.phase === 'signedOut' || hostPublicMode)) {
             const signedOut = azureStateCard(
                 'Browse Azure Storage',
-                azure.message || 'Connect with VS Code Microsoft authentication to browse Azure public cloud read-only.',
+                (!hostPublicMode && azure.message) || 'Connect with VS Code Microsoft authentication to browse Azure public cloud read-only.',
                 'Connect to Azure',
                 'azureBrowserConnect',
             );
@@ -584,40 +655,12 @@
                     'Subscription Reader access lists accounts; account-level Storage Blob Data Reader is required to list containers and files.',
                 ),
             );
-            signedOut.appendChild(
-                actionButton('Open public container', 'showPublicContainer', 'btn subtle'),
-            );
-            signedOut.appendChild(
-                actionButton('Close', 'azureBrowserClose', 'btn subtle'),
-            );
             browser.appendChild(signedOut);
-            if (publicContainerFormOpen) {
-                browser.appendChild(publicContainerForm());
-            }
             return;
         }
 
-        const identity = element('header', 'azure-identity-bar');
-        const identityCopy = element('div', 'azure-identity');
-        identityCopy.appendChild(element('span', 'azure-avatar', publicMode ? 'P' : 'MS'));
-        const identityText = element('div');
-        identityText.appendChild(
-            element(
-                'h2',
-                null,
-                publicMode
-                    ? 'Public container · no sign-in'
-                    : azure.identity ? azure.identity.label : 'Microsoft account',
-            ),
-        );
-        identityText.appendChild(
-            element('p', null, publicMode
-                ? 'Read-only listing · no anonymous account or container discovery'
-                : 'Azure public cloud · read-only browsing'),
-        );
-        identityCopy.appendChild(identityText);
-        identity.appendChild(identityCopy);
         if (!publicMode) {
+            const identity = element('div', 'azure-identity-bar');
             identity.appendChild(
                 azureSelect(
                     'Tenant',
@@ -633,27 +676,7 @@
                     azure.selectedSubscriptionId,
                 ),
             );
-        }
-        const identityActions = element('div', 'azure-identity-actions');
-        identityActions.appendChild(
-            actionButton('Connect to Azure', 'azureBrowserConnect', 'btn subtle'),
-        );
-        identityActions.appendChild(
-            actionButton('Open public container', 'showPublicContainer', 'btn subtle'),
-        );
-        const refresh = actionButton('Refresh', 'azureBrowserRefresh', 'btn subtle');
-        refresh.disabled = azure.phase === 'loading';
-        identityActions.appendChild(refresh);
-        identityActions.appendChild(
-            actionButton('Disconnect', 'azureBrowserDisconnect', 'btn subtle'),
-        );
-        identityActions.appendChild(
-            actionButton('Close', 'azureBrowserClose', 'btn subtle'),
-        );
-        identity.appendChild(identityActions);
-        browser.appendChild(identity);
-        if (publicContainerFormOpen || (publicMode && !azure.publicContainer)) {
-            browser.appendChild(publicContainerForm());
+            browser.appendChild(identity);
         }
 
         if (!publicMode && azure.phase === 'loading' && azure.accounts.length === 0) {
@@ -853,15 +876,24 @@
             } else if (azure.errorKind === 'notFound') {
                 title = 'Storage location not found or not visible';
             }
-            browsePane.appendChild(
-                azureStateCard(
-                    title,
-                    azure.message || 'Retry the request or choose another account.',
-                    azure.errorKind === 'accountDisabled' ? null
-                        : storageConsent ? 'Authorize storage access' : 'Retry',
-                    azure.errorKind === 'accountDisabled' ? null : 'azureBrowserRetry',
-                ),
+            const publicAccess = !publicMode && azure.errorKind === 'dataAccess'
+                ? azure.containerPublicAccess : null;
+            const card = azureStateCard(
+                title,
+                azure.message || 'Retry the request or choose another account.',
             );
+            if (publicAccess === 'Container') {
+                card.appendChild(element('p', null,
+                    'This container allows anonymous access. Your account can manage the storage account but has no data role (Storage Blob Data Reader).'));
+                card.appendChild(actionButton('Browse anonymously (public container)', 'azureBrowserBrowseAnonymously', 'btn primary'));
+            } else if (publicAccess === 'Blob') {
+                card.appendChild(element('p', null, 'Files are publicly readable by URL, but cannot be listed anonymously.'));
+            }
+            if (azure.errorKind !== 'accountDisabled') {
+                card.appendChild(actionButton(storageConsent ? 'Authorize storage access' : 'Retry',
+                    'azureBrowserRetry', publicAccess === 'Container' ? 'btn' : 'btn primary'));
+            }
+            browsePane.appendChild(card);
             layout.appendChild(browsePane);
             browser.appendChild(layout);
             return;
@@ -1011,19 +1043,18 @@
         clear(list);
         const azureSource = state.sourceMode === 'azure';
         const location = azureSource
-            ? state.storageUrl
+            ? state.storageUrl && (state.locationLabel || state.storageUrl)
             : state.locationLabel || state.sourceLabel;
-        byId('source-label').textContent = location
-            || (azureSource ? 'No Azure source selected' : 'No local source selected');
-        const locationAction = byId('change-source-location');
-        locationAction.dataset.action = azureSource
-            ? 'openAzureBrowser'
-            : 'openLocalDialog';
-        locationAction.textContent = azureSource
-            ? 'Change Azure selection'
-            : location
-                ? 'Change location'
-                : 'Choose location';
+        const sourceLabel = byId('source-label');
+        sourceLabel.textContent = location || 'None';
+        sourceLabel.title = (azureSource ? state.storageUrl : state.locationTitle) || '';
+        const pathDetails = byId('source-paths');
+        const pathText = byId('source-path-text');
+        pathDetails.hidden = !sourceLabel.title;
+        if (pathText.textContent !== sourceLabel.title) {
+            pathDetails.open = false;
+            pathText.textContent = sourceLabel.title;
+        }
 
         // A new source starts with a clean filter: a leftover query that hides
         // every file in a folder the user just chose reads as "nothing found".
@@ -1050,16 +1081,7 @@
               })
             : state.files;
 
-        const empty = byId('file-empty');
-        if (state.files.length === 0) {
-            empty.hidden = false;
-            empty.textContent = 'Select a file, folder, or URL to begin.';
-        } else if (matches.length === 0) {
-            empty.hidden = false;
-            empty.textContent = 'No files match this filter.';
-        } else {
-            empty.hidden = true;
-        }
+        byId('file-empty').hidden = state.files.length === 0 || matches.length > 0;
 
         function treeNode() {
             return { folders: new Map(), files: [] };
@@ -1176,25 +1198,47 @@
         });
     }
 
-    function visibleTabs() {
+    function visibleSqlKinds() {
         const statements = state.statements || {};
-        return TABS.filter(function (tab) {
-            if (tab.always) {
-                return true;
-            }
-            const text = statements[tab.id];
-            return typeof text === 'string' && text.trim().length > 0;
+        return SQL_KINDS.filter(function (kind) {
+            return typeof statements[kind.id] === 'string' && statements[kind.id].trim().length > 0;
         });
+    }
+
+    function preferredSqlKind(requested) {
+        const kinds = visibleSqlKinds();
+        const kind = LEGACY_SQL_KINDS.get(requested) || requested;
+        return kinds.find(function (entry) { return entry.id === kind; }) || kinds[0];
+    }
+
+    function resultTab() {
+        const tab = state.activeTab;
+        if (tab === 'metadata' || tab === 'schema') {
+            return 'schema';
+        }
+        if (tab === 'credential_setup') {
+            return tab;
+        }
+        return tab !== 'preview' && visibleSqlKinds().length ? 'sql' : 'preview';
+    }
+
+    function selectResultTab(tab) {
+        const kind = tab === 'sql' ? preferredSqlKind(lastSqlKind) : null;
+        post({ type: 'setTab', tab: kind ? kind.id : tab });
     }
 
     function renderTabs() {
         const bar = byId('tablist');
         clear(bar);
-        visibleTabs().forEach(function (tab) {
+        TABS.filter(function (tab) {
+            return tab.id !== 'sql' || visibleSqlKinds().length > 0;
+        }).forEach(function (tab) {
             const button = template('tpl-tab');
             button.textContent = tab.label;
             button.dataset.tab = tab.id;
-            const selected = tab.id === state.activeTab;
+            button.id = 'tab-' + tab.id;
+            button.setAttribute('aria-controls', 'panel');
+            const selected = tab.id === resultTab();
             button.setAttribute('aria-selected', selected ? 'true' : 'false');
             button.tabIndex = selected ? 0 : -1;
             bar.appendChild(button);
@@ -1345,14 +1389,15 @@
             return;
         }
         if (!state.selectedFileId && !(state.sourceMode === 'azure' && state.metadata)) {
-            const start = element('div', 'start-state');
-            start.appendChild(
-                element('p', 'empty', 'Select a file, folder, or URL to begin.'),
-            );
             if (state.remoteAnalyzable) {
+                const start = element('div', 'start-state');
                 start.appendChild(renderAnalyzeRemoteAction());
+                container.appendChild(start);
+            } else if (!state.busy) {
+                container.appendChild(element('p', 'empty', state.sourceMode === 'azure'
+                    ? 'Select an Azure source to begin.'
+                    : 'No data file is available to preview.'));
             }
-            container.appendChild(start);
             return;
         }
 
@@ -1381,25 +1426,30 @@
             }
         }
 
-        const scroll = element('div', 'table-scroll');
+        const scroll = element('div', 'table-scroll preview-table-scroll');
+        scroll.tabIndex = 0;
+        scroll.setAttribute('role', 'region');
+        scroll.setAttribute('aria-label', 'Data preview table');
         const table = document.createElement('table');
         const caption = element(
             'caption',
             null,
-            'Showing ' +
-                preview.rows.length +
-                (preview.truncated ? ' of more rows' : ' rows') +
-                (preview.total_rows !== null && preview.total_rows !== undefined
-                    ? ' · ' + preview.total_rows
-                        + (preview.total_rows_estimated ? ' total (estimated)' : ' total')
-                    : ' · total unknown'),
+            preview.total_rows == null
+                ? 'Showing the first ' + preview.rows.length + ' rows'
+                : 'Showing ' + preview.rows.length + ' of '
+                    + (preview.total_rows_estimated ? 'about ' : '') + preview.total_rows + ' rows',
         );
         table.appendChild(caption);
 
         const thead = document.createElement('thead');
         const headRow = document.createElement('tr');
         preview.columns.forEach(function (column) {
-            const cell = element('th', null, column.name + ' (' + column.type + ')');
+            const cell = element('th', null, column.name);
+            const sqlTypes = state.previewSqlTypes || {};
+            if (Object.prototype.hasOwnProperty.call(sqlTypes, column.name)) {
+                cell.appendChild(element('span', 'preview-sql-type', sqlTypes[column.name]));
+            }
+            cell.title = 'Detected type: ' + column.type;
             cell.scope = 'col';
             headRow.appendChild(cell);
         });
@@ -1421,6 +1471,14 @@
 
     function renderSchema(container) {
         const metadata = state.metadata;
+        if (metadata) {
+            const details = element('details', 'file-details');
+            details.open = fileDetailsOpen || state.activeTab === 'metadata';
+            details.addEventListener('toggle', function () { fileDetailsOpen = details.open; });
+            details.appendChild(element('summary', null, 'File details'));
+            renderMetadata(details);
+            container.appendChild(details);
+        }
         if (!metadata || !metadata.schema || metadata.schema.length === 0) {
             renderLimitation(container);
             container.appendChild(
@@ -1648,6 +1706,31 @@
         container.appendChild(section);
     }
 
+    const SQL_KEYWORDS = new Set((
+        'AS BEGIN BULK COLLATE CREATE CREDENTIAL DATA_SOURCE DATABASE DECLARE DEFAULT DELETE DROP ' +
+        'ELSE END EXEC EXTERNAL FILE FILE_FORMAT FORMAT FROM GO IF INSERT INTO LOCATION MAX NOT NULL ' +
+        'OPENJSON OPENROWSET SELECT TABLE TOP TRY_CAST TYPE UNION UPDATE USE VALUES WHERE WITH ' +
+        'BIGINT BIT CHAR DATE DATETIME2 DATETIMEOFFSET DECIMAL FLOAT INT NCHAR NUMERIC NVARCHAR ' +
+        'REAL SMALLINT TIME TINYINT UNIQUEIDENTIFIER VARBINARY VARCHAR'
+    ).split(' '));
+
+    function renderSqlTokens(node, text) {
+        const pattern = /(--[^\r\n]*|\/\*[\s\S]*?\*\/)|(N?'(?:''|[^'])*')|(\[(?:\]\]|[^\]])*\])|(\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b)|([A-Z_][A-Z_0-9]*)/gi;
+        const fragment = document.createDocumentFragment();
+        let cursor = 0;
+        for (const match of text.matchAll(pattern)) {
+            const type = match[1] ? 'comment' : match[2] ? 'string' : match[3] ? 'identifier'
+                : match[4] ? 'number' : SQL_KEYWORDS.has(match[0].toUpperCase()) ? 'keyword' : null;
+            if (type) {
+                fragment.append(text.slice(cursor, match.index));
+                fragment.appendChild(element('span', 'sql-token-' + type, match[0]));
+                cursor = match.index + match[0].length;
+            }
+        }
+        fragment.append(text.slice(cursor));
+        node.appendChild(fragment);
+    }
+
     function renderSqlBlock(container, kind, text) {
         if (!text) {
             container.appendChild(
@@ -1670,17 +1753,61 @@
                 'Open in MSSQL editor';
             block.querySelector('[data-sql-action="open"]').classList.add('primary');
         }
-        block.querySelector('code').textContent = text;
+        const banner = /^(?:[ \t]*(?:--[^\r\n]*)?\r?\n)+/.exec(text);
+        const body = banner ? text.slice(banner[0].length) : text;
+        if (banner && body.trim()) {
+            const details = element('details', 'sql-about');
+            details.open = expandedSqlComments.has(kind);
+            details.addEventListener('toggle', function () {
+                if (details.open) {
+                    expandedSqlComments.add(kind);
+                } else {
+                    expandedSqlComments.delete(kind);
+                }
+            });
+            details.appendChild(element('summary', null, 'About this statement'));
+            details.appendChild(element('pre', 'sql-token-comment', banner[0].trimEnd()));
+            block.insertBefore(details, block.querySelector('pre'));
+        }
+        renderSqlTokens(block.querySelector('code'), body.trim() ? body : text);
         block.querySelector('pre').setAttribute('aria-label', kind + ' statement');
         container.appendChild(block);
     }
 
-    function renderStatement(container, kind) {
+    function renderStatement(container, selected) {
+        const kind = selected.id;
+        const picker = selectControl('Statement', 'sqlKind', visibleSqlKinds(), kind);
+        picker.querySelector('select').setAttribute('aria-label', 'Statement');
+        container.appendChild(picker);
+        const source = state.sqlSource || {};
+        const sourceFields = element('div', 'sql-source-fields');
+        for (const field of [
+            { key: 'name', label: 'Data source name', placeholder: 'MyDataSource' },
+            { key: 'url', label: 'Storage location', placeholder: 'abs://container@account.blob.core.windows.net' },
+        ]) {
+            const edit = 'sql-' + field.key;
+            const error = source[field.key + 'Error'];
+            const value = error ? submittedSqlSource.get(edit) ?? '' : source[field.key];
+            const label = textControl(field.label, edit, value, field.placeholder);
+            const input = label.querySelector('input');
+            input.setAttribute('aria-label', field.label);
+            input.maxLength = 2048;
+            if (error) {
+                const message = element('span', 'error', error);
+                message.id = edit + '-error';
+                message.setAttribute('role', 'alert');
+                input.setAttribute('aria-invalid', 'true');
+                input.setAttribute('aria-describedby', message.id);
+                label.appendChild(message);
+            }
+            sourceFields.appendChild(label);
+        }
+        container.appendChild(sourceFields);
         if (!state.selectedFileId) {
             renderNamingOptions(container);
         }
         renderLimitation(container);
-        renderDocumentationLinks(container, state.quickAnalyze.documentation);
+        renderDocumentationLinks(container, (state.sqlDocumentation || {})[kind] || []);
         renderSqlBlock(container, kind, (state.statements || {})[kind]);
     }
 
@@ -1802,11 +1929,9 @@
         urlLabel.appendChild(urlInput);
         known.appendChild(urlLabel);
         const urlActions = element('div', 'storage-url-actions');
-        urlActions.appendChild(
-            state.sourceMode === 'azure'
-                ? actionButton('Change Azure selection', 'openAzureBrowser', 'btn')
-                : actionButton('Use URL', 'useStorageUrl', 'btn primary'),
-        );
+        if (!urlInput.readOnly) {
+            urlActions.appendChild(actionButton('Use URL', 'useStorageUrl', 'btn primary'));
+        }
         const clearUrl = actionButton('Clear', 'clearStorageUrl', 'btn subtle');
         clearUrl.hidden = !state.storageUrl;
         urlActions.appendChild(clearUrl);
@@ -2194,7 +2319,15 @@
     }
 
     function renderPanel() {
-        const panel = byId('panel');
+        const panel = byId('panel-results');
+        const tab = resultTab();
+        const showLocalStart = tab === 'preview' && state.sourceMode === 'local' && !state.sourceLabel;
+        byId('local-start').hidden = !showLocalStart;
+        byId('start-workspace-folder').hidden = !state.hasWorkspaceFolder;
+        byId('change-source').hidden = showLocalStart;
+        byId('return-to-local').hidden = !state.hasRetainedLocalSource;
+        byId('change-workspace-folder').hidden = !state.hasWorkspaceFolder;
+        byId('panel').setAttribute('aria-labelledby', 'tab-' + tab);
         const parser = panel.querySelector('.parser-settings');
         if (parser) {
             parserSettingsOpen = parser.open;
@@ -2214,17 +2347,24 @@
             panel.appendChild(element('p', 'notice', 'Sampled schema — the full source has not been verified.'));
         }
         renderFileSettings(panel);
-        const tab = state.activeTab;
-        if (tab === 'metadata') {
-            renderMetadata(panel);
-        } else if (tab === 'preview') {
+        if (showLocalStart) {
+            return;
+        }
+        if (tab === 'preview') {
             renderPreview(panel);
         } else if (tab === 'schema') {
             renderSchema(panel);
         } else if (tab === 'credential_setup') {
             renderCredentialSetup(panel);
         } else {
-            renderStatement(panel, tab);
+            const selected = preferredSqlKind(state.activeTab);
+            if (selected) {
+                if (lastSqlKind !== state.activeTab && visibleSqlKinds().some(({ id }) => id === state.activeTab)) {
+                    lastSqlKind = state.activeTab;
+                    persistViewState();
+                }
+                renderStatement(panel, selected);
+            }
         }
     }
 
@@ -2233,31 +2373,71 @@
             return;
         }
         const focus = captureFocus();
+        const start = byId('local-start');
+        const browser = byId('azure-browser');
+        const focusWasInStart = start.contains(document.activeElement);
+        const focusWasInAzure = browser.contains(document.activeElement);
+        const wasAzureOpen = !browser.hidden;
         renderHeader();
         renderStatus();
         renderAzureBrowser();
         renderFiles();
         renderTabs();
-        renderPanel();
+        renderingPanel = true;
+        try {
+            renderPanel();
+        } finally {
+            renderingPanel = false;
+        }
         restoreFocus(focus);
-        if (focusSourceTabAfterClose && !state.azure.open) {
-            focusSourceTabAfterClose = false;
-            const activeSource = document.querySelector(
-                '[data-source-mode][aria-selected="true"]',
-            );
-            if (activeSource instanceof HTMLElement) {
-                activeSource.focus({ preventScroll: true });
-            }
+        if (state.azure.open && !wasAzureOpen) {
+            (byId(azureEntryFocus) || byId('azure-back')).focus({ preventScroll: true });
+            azureEntryFocus = null;
+        } else if (state.azure.open && focusWasInAzure && !browser.contains(document.activeElement)) {
+            browser.querySelector('[data-action="switchAzureView"][aria-pressed="true"]')
+                .focus({ preventScroll: true });
+        } else if (wasAzureOpen && !state.azure.open) {
+            const menu = byId(azureReturnFocus);
+            (menu && !menu.closest('[hidden]') ? menu.querySelector('summary') : byId('panel'))
+                .focus({ preventScroll: true });
+            azureReturnFocus = null;
+            azureView = null;
+            publicContainerFormOpen = false;
+            publicContainerUrlDraft = '';
+            publicContainerPrefixDraft = '';
+        } else if (focusWasInStart && start.hidden) {
+            byId('panel').focus({ preventScroll: true });
         }
     }
 
     // -- events --------------------------------------------------------------
+
+    function switchAzureView(mode) {
+        azureView = mode;
+        rerenderAzureBrowser();
+        byId('azure-mode-' + mode).focus({ preventScroll: true });
+    }
+
+    document.addEventListener('mousedown', function (event) {
+        if (event.button === 0 && event.target instanceof Element
+            && event.target.closest('[data-sql-action], [data-action="exportAllSql"]')
+            && document.activeElement?.matches('[data-edit="sql-name"], [data-edit="sql-url"]')) {
+            event.preventDefault();
+        }
+    });
 
     document.addEventListener('click', function (event) {
         const target = event.target;
         if (!(target instanceof Element)) {
             return;
         }
+
+        const clickedMenu = target.closest('.action-menu');
+        document.querySelectorAll('.action-menu[open]').forEach(function (menu) {
+            if (menu !== clickedMenu) {
+                menu.open = false;
+            }
+        });
 
         const fileItem = target.closest('.file-item');
         if (fileItem && fileItem.dataset.fileId) {
@@ -2315,18 +2495,15 @@
 
         const tab = target.closest('.tab');
         if (tab && tab.dataset.tab) {
-            post({ type: 'setTab', tab: tab.dataset.tab });
-            return;
-        }
-
-        const sourceTab = target.closest('[data-source-tab]');
-        if (sourceTab) {
-            post({ type: 'setTab', tab: sourceTab.dataset.sourceTab });
+            selectResultTab(tab.dataset.tab);
             return;
         }
 
         const sqlAction = target.closest('[data-sql-action]');
         if (sqlAction) {
+            sqlAction.focus({ preventScroll: true });
+            commitSqlSourceEdit('sql-name');
+            commitSqlSourceEdit('sql-url');
             const block = sqlAction.closest('.sql-block');
             const kind = block ? block.dataset.kind : null;
             if (kind) {
@@ -2352,7 +2529,28 @@
             return;
         }
         const name = action.dataset.action;
-        if (name === 'showPublicContainer') {
+        if (name === 'exportAllSql') {
+            action.focus({ preventScroll: true });
+            commitSqlSourceEdit('sql-name');
+            commitSqlSourceEdit('sql-url');
+        }
+        if (clickedMenu) {
+            clickedMenu.open = false;
+            clickedMenu.querySelector('summary').focus();
+        }
+        if (name === 'openPublicSource' || name === 'openAzureBrowser') {
+            publicContainerFormOpen = name === 'openPublicSource';
+            azureView = publicContainerFormOpen ? 'public' : 'authenticated';
+            azureReturnFocus = clickedMenu?.id || null;
+            azureEntryFocus = publicContainerFormOpen ? 'azure-public-container-url' : 'azure-back';
+            post({ type: 'openAzureBrowser', preserveSource: true });
+            return;
+        }
+        if (name === 'switchAzureView') {
+            switchAzureView(action.dataset.mode);
+            return;
+        }
+        if (name === 'editPublicContainer') {
             publicContainerFormOpen = true;
             rerenderAzureBrowser();
             byId('azure-public-container-url').focus();
@@ -2361,6 +2559,12 @@
         if (name === 'azureBrowserOpenPublicContainer') {
             event.preventDefault();
             submitPublicContainer();
+            return;
+        }
+        if (name === 'azureBrowserBrowseAnonymously') {
+            azureView = null;
+            publicContainerFormOpen = false;
+            post({ type: name });
             return;
         }
         if (['azureBrowserClose', 'azureBrowserDisconnect', 'azureBrowserConnect', 'activateLocalSource'].includes(name)) {
@@ -2391,9 +2595,6 @@
             post({ type: name, fileId: action.dataset.fileId, key: action.dataset.parserKey });
             return;
         }
-        if (name === 'azureBrowserClose') {
-            focusSourceTabAfterClose = true;
-        }
         if (name === 'useStorageUrl') {
             const input = document.querySelector('.storage-url-input');
             pendingEdits.delete('knownStorageUrl');
@@ -2420,6 +2621,11 @@
     document.addEventListener('change', function (event) {
         const target = event.target;
         if (!(target instanceof Element)) {
+            return;
+        }
+        const sqlEdit = target.dataset.edit;
+        if (sqlEdit === 'sqlKind') {
+            post({ type: 'setTab', tab: target.value });
             return;
         }
         if (target.id === 'platform') {
@@ -2577,6 +2783,10 @@
             persistViewState();
             return;
         }
+        if (edit === 'sql-name' || edit === 'sql-url') {
+            pendingEdits.set(edit, value);
+            return;
+        }
 
         const messageType = {
             tableName: 'setTableName',
@@ -2592,29 +2802,60 @@
         post({ type: messageType, fileId: target.dataset.fileId || null, value: value });
     });
 
+    document.addEventListener('focusout', function (event) {
+        if (!renderingPanel && event.target instanceof HTMLInputElement
+            && ['sql-name', 'sql-url'].includes(event.target.dataset.edit)) {
+            commitSqlSourceEdit(event.target.dataset.edit);
+        }
+    });
+
     document.addEventListener('keydown', function (event) {
-        const sourceTab = event.target instanceof Element
-            ? event.target.closest('.source-tab')
-            : null;
-        if (
-            sourceTab
-            && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)
-        ) {
-            const tabs = Array.from(document.querySelectorAll('.source-tab'));
-            const current = tabs.indexOf(sourceTab);
-            const next = event.key === 'Home'
-                ? 0
-                : event.key === 'End'
-                    ? tabs.length - 1
-                    : (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length)
-                        % tabs.length;
+        const result = event.target instanceof Element ? event.target.closest('#tablist .tab') : null;
+        if (result && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+            const tabs = Array.from(byId('tablist').children);
+            const current = tabs.indexOf(result);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                : (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
             event.preventDefault();
             tabs[next].focus({ preventScroll: true });
+            selectResultTab(tabs[next].dataset.tab);
+            return;
+        }
+        if (event.key === 'Enter' && event.target instanceof HTMLInputElement
+            && ['sql-name', 'sql-url'].includes(event.target.dataset.edit)) {
+            event.preventDefault();
+            commitSqlSourceEdit(event.target.dataset.edit);
+            return;
+        }
+        const mode = event.target instanceof Element
+            ? event.target.closest('[data-action="switchAzureView"]') : null;
+        if (mode && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+            event.preventDefault();
+            switchAzureView(event.key === 'Home' || (event.key !== 'End' && mode.dataset.mode === 'public')
+                ? 'authenticated' : 'public');
+            return;
+        }
+        const menu = event.target instanceof Element ? event.target.closest('.action-menu') : null;
+        if (menu && event.key === 'Escape' && menu.open) {
+            event.preventDefault();
+            menu.open = false;
+            menu.querySelector('summary').focus();
+            return;
+        }
+        if (menu && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+            event.preventDefault();
+            menu.open = true;
+            const items = Array.from(menu.querySelectorAll('button:not([hidden]):not(:disabled)'));
+            if (items.length) {
+                const current = items.indexOf(event.target);
+                const next = event.key === 'ArrowDown' ? (current + 1) % items.length
+                    : (current <= 0 ? items.length - 1 : current - 1);
+                items[next].focus();
+            }
             return;
         }
         if (event.key === 'Escape' && state && state.azure.open) {
             event.preventDefault();
-            focusSourceTabAfterClose = true;
             post({ type: 'azureBrowserClose' });
             return;
         }

@@ -91,6 +91,12 @@ function initialSnapshot(options: AppStateOptions): AppStateSnapshot {
         selectedFileId: null,
         sourceLabel: null,
         locationLabel: null,
+        sqlSource: { name: '', url: '', nameError: '', urlError: '' },
+        previewSqlTypes: {},
+        sqlDocumentation: {},
+        locationTitle: null,
+        hasWorkspaceFolder: Boolean(options.workspaceFolders?.length),
+        hasRetainedLocalSource: false,
         metadata: null,
         preview: null,
         statements: null,
@@ -209,6 +215,10 @@ export class AppStateStore {
 
     setWorkspaceFolders(folders: readonly string[]): void {
         this.workspaceFolders = folders.slice();
+        const hasWorkspaceFolder = folders.length > 0;
+        if (hasWorkspaceFolder !== this.snapshot.hasWorkspaceFolder) {
+            this.update({ hasWorkspaceFolder });
+        }
     }
 
     subscribe(listener: StateListener): () => void {
@@ -244,6 +254,7 @@ export class AppStateStore {
             selectedFileId: null,
             sourceLabel: null,
             locationLabel: null,
+            locationTitle: null,
             metadata: null,
             preview: null,
             statements: null,
@@ -251,6 +262,7 @@ export class AppStateStore {
             remoteSchema: null,
             columnOverrides: {},
             recommendedSqlTypes: {},
+            previewSqlTypes: {},
             parserOverrides: {},
             canUndoSettings: false,
             settingsRevision: this.snapshot.settingsRevision + 1,

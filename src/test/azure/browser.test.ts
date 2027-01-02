@@ -17,6 +17,7 @@ import {
     azureStorageUrl,
 } from '../../azure/browser';
 import { AzureBrowserError, classifyStorageError } from '../../azure/errors';
+import type { AzureContainerPublicAccess } from '../../azure/types';
 import {
     StorageBrowserClient,
     type StoragePage,
@@ -1053,6 +1054,93 @@ test('authenticated failures never silently fall back to anonymous browsing or r
     assert.equal(subject.snapshot.errorKind, 'accountDisabled');
 });
 
+test('only an explicit click after Container-level ARM confirmation opens the same prefix anonymously', async (t) => {
+    const prefix = 'orders/%2F café/';
+    for (const level of ['Container', 'Blob', 'None', 'ARM failure', 'Unknown 403'] as const) {
+        await t.test(level, async () => {
+            const armCalls: string[][] = [];
+            const authAfterDenial: { readonly scopes: readonly string[]; readonly silent: boolean | undefined }[] = [];
+            let listingDenied = false;
+            const anonymous: string[][] = [];
+            class MetadataArm extends FakeArm {
+                override async getContainerPublicAccess(
+                    token: string, subscription: string, account: { name: string }, container: string,
+                ): Promise<AzureContainerPublicAccess | null> {
+                    armCalls.push([token, subscription, account.name, container]);
+                    if (level === 'ARM failure') {
+                        throw new AzureBrowserError('controlAccess', 'ARM access denied.', 403);
+                    }
+                    return level === 'Container' || level === 'Blob' ? level : null;
+                }
+            }
+            const dataError = classifyStorageError({
+                statusCode: 403,
+                code: level === 'Unknown 403' ? 'Unknown' : 'AuthorizationPermissionMismatch',
+            }, { operation: 'blobs', access: 'authenticated' });
+            class DeniedFolderStorage extends FakeStorage {
+                override async listBlobs(_host: string, _container: string, currentPrefix: string): Promise<StoragePage> {
+                    if (currentPrefix === prefix) {
+                        listingDenied = true;
+                        throw dataError;
+                    }
+                    return {
+                        items: currentPrefix === ''
+                            ? [{ kind: 'folder', name: 'orders', prefix: 'orders/' }]
+                            : [{ kind: 'folder', name: '%2F café', prefix }],
+                        continuationToken: undefined,
+                    };
+                }
+                override async listPublicBlobs(host: string, container: string, currentPrefix: string): Promise<StoragePage> {
+                    anonymous.push([host, container, currentPrefix]);
+                    return {
+                        items: [{ kind: 'file', name: 'sample.csv', blobName: `${prefix}sample.csv`, sizeBytes: 10, modifiedAt: new Date(0) }],
+                        continuationToken: undefined,
+                    };
+                }
+            }
+            const subject = new AzureBrowser({
+                authentication: new MicrosoftAuthentication(async (_provider, scopes, options) => {
+                    const arm = scopes.includes(ARM_SCOPE);
+                    if (listingDenied) {
+                        authAfterDenial.push({ scopes, silent: options.silent });
+                    }
+                    return { ...SESSION, accessToken: arm ? 'arm-token' : 'storage-token' };
+                }),
+                arm: new MetadataArm(),
+                storage: new DeniedFolderStorage(),
+            });
+            await subject.connect();
+            const account = await subject.selectAccount(ACCOUNT_ID);
+            const container = await subject.openEntry(account.entries[0].id);
+            await subject.browseAnonymously();
+            const folder = await subject.openEntry(container.entries[0].id);
+            const failed = await subject.openEntry(folder.entries[0].id);
+            assert.equal(failed.mode, 'authenticated');
+            assert.equal(failed.message, dataError.message);
+            assert.equal(failed.containerPublicAccess, level === 'Container' || level === 'Blob' ? level : null);
+            assert.deepEqual(armCalls, level === 'Unknown 403' ? [] : [['arm-token', SUBSCRIPTION, 'lake001', 'landing']]);
+            assert.deepEqual(anonymous, []);
+            const result = await subject.browseAnonymously();
+            assert.deepEqual(authAfterDenial, level === 'Unknown 403' ? []
+                : [{ scopes: [ARM_SCOPE, `${TENANT_SCOPE_PREFIX}${TENANT_ID}`], silent: true }]);
+            if (level !== 'Container') {
+                assert.equal(result, failed);
+                assert.deepEqual(anonymous, []);
+                return;
+            }
+            assert.deepEqual(anonymous, [['lake001.blob.core.windows.net', 'landing', prefix]]);
+            assert.equal(result.mode, 'public');
+            assert.equal(result.phase, 'ready');
+            assert.deepEqual(result.path, failed.path);
+            await subject.openEntry(result.entries[0].id);
+            assert.deepEqual(subject.selectedLocation(), {
+                access: 'public',
+                url: 'abs://landing@lake001.blob.core.windows.net/orders/%252F%20caf%C3%A9/sample.csv',
+            });
+        });
+    }
+});
+
 test('an incompatible Azure source stays in the browser and generates no setup', async () => {
     const subject = browser().value;
     await subject.connect();
@@ -1066,6 +1154,7 @@ test('an incompatible Azure source stays in the browser and generates no setup',
         version: '1.0.9',
         workspaceFolders: () => [],
         showOpenDialog: async () => undefined,
+        pickWorkspaceFolder: async () => undefined,
         copyToClipboard: async () => undefined,
         openUntitledDocument: async () => undefined,
         openExternal: async () => true,
@@ -1081,10 +1170,12 @@ test('an incompatible Azure source stays in the browser and generates no setup',
     };
     const controller = new UiController(host, store, { azure: subject });
     try {
+        const priorStatements = store.state.statements;
         await controller.handle({ type: 'azureBrowserUseSelectedFile' });
         assert.equal(store.state.azure.open, true);
         assert.equal(store.state.storageUrl, '');
-        assert.equal(store.state.statements, null);
+        assert.equal(store.state.sourceMode, 'local');
+        assert.equal(store.state.statements, priorStatements);
         assert.match(store.state.error ?? '', /not supported by the current SQL platform/);
     } finally {
         await controller.dispose();
@@ -1112,6 +1203,7 @@ test('using an Azure file hands its canonical URL to existing Credential Setup',
             localPickerCalls += 1;
             return undefined;
         },
+        pickWorkspaceFolder: async () => undefined,
         copyToClipboard: async () => undefined,
         openUntitledDocument: async () => undefined,
         openExternal: async () => true,
@@ -1267,22 +1359,23 @@ test('using an Azure file hands its canonical URL to existing Credential Setup',
         assert.match(bulkSql, /FROM 'Holiday\.csv'/);
         assert.match(store.state.notice ?? '', /were not downloaded or analyzed/);
 
-        await controller.handle({ type: 'openAzureBrowser' });
-        assert.equal(store.state.azure.open, true);
-        await controller.handle({ type: 'activateLocalSource' });
+        await controller.handle({ type: 'setStorageUrl', value: '' });
         assert.equal(store.state.azure.open, false);
         assert.equal(store.state.azure.phase, 'closed');
         assert.equal(store.state.azure.identity, null);
         assert.equal(store.state.sourceKind, 'local');
         assert.equal(store.state.sourceMode, 'local');
         assert.equal(store.state.storageUrl, '');
-        assert.equal(store.state.activeTab, 'preview');
+        assert.equal(store.state.activeTab, 'credential_setup');
         assert.equal(localPickerCalls, 0);
         assert.deepEqual(
             (store.state.files as readonly { id: string }[]).map((file) => file.id),
             retainedIds,
         );
         assert.deepEqual(store.state.metadata, retainedMetadata);
+        assert.equal(store.state.sourceLabel, retainedLocation);
+        await controller.handle({ type: 'setStorageUrl', value: 'abs://data@lake001.blob.core.windows.net/' });
+        assert.equal(store.state.sourceMode, 'local');
         assert.equal(store.state.sourceLabel, retainedLocation);
 
         await controller.handle({ type: 'openLocalDialog' });

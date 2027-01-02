@@ -9,7 +9,7 @@ import {
 } from './auth';
 import { ArmClient } from './armClient';
 import { AzureBrowserError } from './errors';
-import { parsePublicContainerUrl, validBlobListingName } from './locations';
+import { parsePublicContainerUrl, validBlobListingName, validBlobPath } from './locations';
 import {
     MAX_STORAGE_ITEMS,
     StorageBrowserClient,
@@ -19,6 +19,7 @@ import {
     CLOSED_AZURE_BROWSER_STATE,
     type AzureBrowserEntry,
     type AzureBrowserState,
+    type AzureContainerPublicAccess,
     type AzureStorageAccount,
     type AzureStorageSelection,
 } from './types';
@@ -208,7 +209,11 @@ export class AzureBrowser {
         return pending;
     }
 
-    async openPublicContainer(url: string, prefix = ''): Promise<AzureBrowserState> {
+    async openPublicContainer(
+        url: string,
+        prefix = '',
+        prefixEncoding: 'encoded' | 'decoded' = 'encoded',
+    ): Promise<AzureBrowserState> {
         this.disconnect();
         this.state = {
             ...CLOSED_AZURE_BROWSER_STATE,
@@ -219,7 +224,7 @@ export class AzureBrowser {
         };
         this.retryOperation = 'location';
         try {
-            const location = parsePublicContainerUrl(url, prefix);
+            const location = parsePublicContainerUrl(url, prefix, prefixEncoding);
             this.state = {
                 ...this.state,
                 publicContainer: {
@@ -234,6 +239,18 @@ export class AzureBrowser {
         } catch (error) {
             return this.fail(error);
         }
+    }
+
+    async browseAnonymously(): Promise<AzureBrowserState> {
+        const account = this.selectedAccount();
+        if (!this.state.open || this.state.mode !== 'authenticated' || this.state.phase !== 'error'
+            || this.state.containerPublicAccess !== 'Container' || !account || !this.container) {
+            return this.state;
+        }
+        // Prefixes from the Blob SDK are decoded; a literal "%2F" must remain literal.
+        return this.openPublicContainer(
+            `https://${account.blobHost}/${encodeURIComponent(this.container)}/`, this.prefix, 'decoded',
+        );
     }
 
     refresh(): Promise<AzureBrowserState> {
@@ -776,7 +793,40 @@ export class AzureBrowser {
             }
             return this.applyItems(page.items, page.continuationToken, append);
         } catch (error) {
+            if (!publicMode && tenantId && this.isCurrent(generation)
+                && error instanceof AzureBrowserError && error.kind === 'dataAccess'
+                && error.statusCode === 403 && error.code === 'AuthorizationPermissionMismatch') {
+                const publicAccess = await this.checkContainerPublicAccess(tenantId, this.container, generation);
+                return this.fail(error, generation, publicAccess);
+            }
             return this.fail(error, generation);
+        }
+    }
+
+    private async checkContainerPublicAccess(
+        tenantId: string,
+        container: string,
+        generation: number,
+    ): Promise<AzureContainerPublicAccess | null> {
+        const account = this.selectedAccount();
+        const subscriptionId = this.state.selectedSubscriptionId;
+        if (!account || !subscriptionId) {
+            return null;
+        }
+        const signal = this.signal();
+        const canBrowsePrefix = validBlobPath(this.prefix);
+        try {
+            const session = await this.session(ARM_SCOPE, tenantId, false);
+            if (!session || !this.isCurrent(generation)) {
+                return null;
+            }
+            const access = await this.arm.getContainerPublicAccess(
+                session.accessToken, subscriptionId, account, container, signal,
+            );
+            return access === 'Container' && !canBrowsePrefix ? null : access;
+        } catch {
+            // ARM metadata is optional; keep the original data-access error if it cannot be read.
+            return null;
         }
     }
 
@@ -1176,6 +1226,7 @@ export class AzureBrowser {
             open: true,
             phase: 'loading',
             errorKind: null,
+            containerPublicAccess: null,
             message,
         };
         const interactive = this.interactiveOperation;
@@ -1213,7 +1264,11 @@ export class AzureBrowser {
         return generation === this.generation;
     }
 
-    private fail(error: unknown, generation?: number): AzureBrowserState {
+    private fail(
+        error: unknown,
+        generation?: number,
+        containerPublicAccess: AzureContainerPublicAccess | null = null,
+    ): AzureBrowserState {
         if (generation !== undefined && !this.isCurrent(generation)) {
             return this.state;
         }
@@ -1226,6 +1281,7 @@ export class AzureBrowser {
             open: true,
             phase: 'error',
             errorKind: safe.kind,
+            containerPublicAccess,
             message: safe.message,
         };
         return this.state;

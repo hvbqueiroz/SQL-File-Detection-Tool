@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## 1.1.32
+
+### Documentation
+
+- Refreshed the walkthrough to show folder selection, typed previews,
+  platform switching, and readable SQL.
+
+## 1.1.31
+
+### Fixed
+
+- When signed-in Azure browsing is denied, choose **Browse anonymously
+  (public container)** if Azure confirms that the container allows public
+  listing. The browser never switches to anonymous access on its own.
+
+## 1.1.30
+
+### Changed
+
+- Open folders or individual files with separate buttons. The start screen
+  also offers a workspace shortcut and Azure options under **More sources**.
+  The header shows what you opened, with full paths on hover and one
+  **Change** menu. Pickers remember your last local directory.
+- Switch between **Signed in** and **Public container** in the Azure browser.
+  Refresh, Disconnect, and account details are in one menu.
+- A compact header and four result tabs make the workspace easier to scan.
+  Preview shows SQL types; Schema includes file details. The SQL tab has
+  syntax highlighting, collapsed statement notes, and optional workspace storage values.
+
 ## 1.1.27
 
 ### Fixed

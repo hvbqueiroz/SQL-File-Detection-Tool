@@ -54,6 +54,8 @@ interface Recorder {
     readonly dialogs: OpenDialogOptions[];
     readonly downloadDir: string;
     dialogResult: readonly OpenDialogSelection[] | undefined;
+    workspaceChoice?: string;
+    readonly workspaceChoices: (readonly string[])[];
     saveResult: string | undefined;
     panelOpens: number;
     clock: number;
@@ -75,6 +77,7 @@ function recorder(options: { workspaceFolders?: string[] } = {}): Recorder {
         warnings: [],
         preferences: new Map<string, unknown>(),
         dialogs: [],
+        workspaceChoices: [],
         downloadDir,
         dialogResult: undefined,
         saveResult: undefined,
@@ -87,6 +90,10 @@ function recorder(options: { workspaceFolders?: string[] } = {}): Recorder {
         showOpenDialog: async (dialogOptions) => {
             state.dialogs.push(dialogOptions);
             return state.dialogResult;
+        },
+        pickWorkspaceFolder: async (choices) => {
+            state.workspaceChoices.push(choices);
+            return state.workspaceChoice;
         },
         copyToClipboard: async (text) => void state.clipboard.push(text),
         openUntitledDocument: async (content, languageId) =>
@@ -895,6 +902,18 @@ test('choosing a folder lists files and selects the first', async () => {
         assert.ok(state.files.length > 3, 'the fixture folder has several data files');
         assert.ok(state.selectedFileId);
         assert.ok(state.metadata);
+        assert.deepEqual(record.dialogs[0], {
+            files: false,
+            folders: true,
+            many: false,
+            title: 'Select a folder to analyze',
+            defaultPath: FIXTURES,
+        });
+        const other = state.files.find((file) => file.id !== state.selectedFileId);
+        assert.ok(other);
+        await ui.handle({ type: 'selectFile', fileId: other.id });
+        assert.equal(snapshot(record).locationLabel, path.basename(FIXTURES));
+        assert.equal(snapshot(record).locationTitle, FIXTURES);
         assert.ok(
             state.files.every((entry) => !entry.label.includes(path.sep)),
             'labels are names, not paths',
@@ -905,7 +924,7 @@ test('choosing a folder lists files and selects the first', async () => {
     }
 });
 
-test('Browse local accepts one or more files', async () => {
+test('Open files filters SQL-readable files and keeps the selected file set as the location', async () => {
     const record = recorder();
     const ui = controller(record);
     try {
@@ -913,7 +932,7 @@ test('Browse local accepts one or more files', async () => {
             { path: path.join(FIXTURES, 'employees.csv'), isDirectory: false },
             { path: path.join(FIXTURES, 'sample.csv'), isDirectory: false },
         ];
-        await ui.handle({ type: 'openLocalDialog' });
+        await ui.handle({ type: 'openFilesDialog' });
         await settle();
 
         const state = snapshot(record);
@@ -924,17 +943,23 @@ test('Browse local accepts one or more files', async () => {
         assert.ok(state.metadata);
         assert.deepEqual(record.dialogs[0], {
             files: true,
-            folders: true,
+            folders: false,
             many: true,
-            title: 'Select data files or a folder to analyze',
+            title: 'Select data files to analyze',
+            defaultPath: FIXTURES,
+            extensions: ['txt', 'dat', 'csv', 'tsv', 'parquet', 'snappy', 'json', 'jsonl', 'ndjson', 'orc', 'rc'],
         });
+        assert.equal(state.locationLabel, '2 files');
+        assert.equal(state.locationTitle, record.dialogResult.map((item) => item.path).join('\n'));
+        await ui.handle({ type: 'selectFile', fileId: state.files[1].id });
+        assert.equal(snapshot(record).locationTitle, state.locationTitle);
     } finally {
         await ui.dispose();
         cleanup(record);
     }
 });
 
-test('Browse local rejects mixed file and folder selections', async () => {
+test('Open folder rejects mixed file and folder selections', async () => {
     const record = recorder();
     const ui = controller(record);
     try {
@@ -942,9 +967,9 @@ test('Browse local rejects mixed file and folder selections', async () => {
             { path: FIXTURES, isDirectory: true },
             { path: path.join(FIXTURES, 'sample.csv'), isDirectory: false },
         ];
-        await ui.handle({ type: 'openLocalDialog' });
+        await ui.handle({ type: 'openFolderDialog' });
 
-        assert.match(snapshot(record).error ?? '', /one folder or one or more files/i);
+        assert.match(snapshot(record).error ?? '', /select one folder/i);
         assert.equal(snapshot(record).files.length, 0);
     } finally {
         await ui.dispose();
@@ -966,6 +991,7 @@ test('outside-workspace File location shows an abbreviated path', async () => {
             '.../private-folder-name/orders.csv',
         );
         assert.ok(!String(snapshot(record).locationLabel).includes(root));
+        assert.equal(snapshot(record).locationTitle, source);
     } finally {
         await ui.dispose();
         cleanup(record);
@@ -1081,21 +1107,122 @@ test('starting a folder scan clears the previous file result', { timeout: 10_000
     }
 });
 
-test('a cancelled picker still switches to the local source tab', async () => {
+test('Browse local switches to an empty local view without opening a picker', async () => {
     const record = recorder();
-    const ui = controller(record);
+    const azure = new AzureBrowser({
+        authentication: new MicrosoftAuthentication(async () => undefined),
+    });
+    const ui = controller(record, { azure });
     try {
-        record.dialogResult = undefined;
+        await ui.handle({ type: 'activateLocalSource' });
+        await ui.handle({ type: 'openAzureBrowser' });
         await ui.handle({ type: 'activateLocalSource' });
         await settle();
         assert.equal(snapshot(record).files.length, 0);
         assert.equal(snapshot(record).error, null);
         assert.equal(snapshot(record).sourceMode, 'local');
         assert.equal(snapshot(record).activeTab, 'preview');
-        assert.deepEqual(
-            record.dialogs.map((dialog) => [dialog.files, dialog.folders]),
-            [[true, true]],
-        );
+        assert.equal(record.dialogs.length, 0);
+        assert.equal(snapshot(record).azure.open, false);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('pickers start with no default outside a workspace, then use the persisted local directory', async () => {
+    const record = recorder({ workspaceFolders: [] });
+    const ui = controller(record);
+    try {
+        await ui.handle({ type: 'openFolderDialog' });
+        assert.equal(record.dialogs[0].defaultPath, undefined);
+        record.dialogResult = [{ path: path.join(FIXTURES, 'sample.csv'), isDirectory: false }];
+        await ui.handle({ type: 'openFilesDialog' });
+        const reopened = controller(record);
+        try {
+            record.dialogResult = undefined;
+            await reopened.handle({ type: 'openFolderDialog' });
+            assert.equal(record.dialogs[2].defaultPath, FIXTURES);
+        } finally {
+            await reopened.dispose();
+        }
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('cancelling either picker preserves the loaded source and Storage SQL setup', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        await ui.loadFiles([path.join(FIXTURES, 'sample.csv')]);
+        const storageUrl = 'https://example.blob.core.windows.net/samples/';
+        await ui.handle({ type: 'setStorageUrl', value: storageUrl });
+        await ui.handle({ type: 'setTab', tab: 'credential_setup' });
+        const before = snapshot(record);
+        assert.equal(before.storageUrl, storageUrl);
+        for (const type of ['openFolderDialog', 'openFilesDialog'] as const) {
+            await ui.handle({ type });
+            assert.equal(snapshot(record), before);
+        }
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('Use workspace folder opens a single root directly and prompts for multiple roots', async () => {
+    const folders = [FIXTURES];
+    const record = recorder({ workspaceFolders: folders });
+    const ui = controller(record);
+    try {
+        await ui.handle({ type: 'useWorkspaceFolder' });
+        assert.equal(snapshot(record).locationTitle, FIXTURES);
+        assert.equal(record.workspaceChoices.length, 0);
+        folders.push(DEMO);
+        const storageUrl = 'https://example.blob.core.windows.net/samples/';
+        await ui.handle({ type: 'setStorageUrl', value: storageUrl });
+        await ui.handle({ type: 'useWorkspaceFolder' });
+        assert.equal(snapshot(record).locationTitle, FIXTURES, 'cancel leaves the source in place');
+        assert.equal(snapshot(record).storageUrl, storageUrl, 'cancel leaves Storage SQL setup in place');
+        record.workspaceChoice = DEMO;
+        await ui.handle({ type: 'useWorkspaceFolder' });
+        assert.deepEqual(record.workspaceChoices, [[FIXTURES, DEMO], [FIXTURES, DEMO]]);
+        assert.equal(snapshot(record).locationTitle, DEMO);
+        assert.equal(record.dialogs.length, 0);
+        await ui.handle({ type: 'openFilesDialog' });
+        assert.equal(record.dialogs[0].defaultPath, DEMO);
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
+
+test('browsing for a replacement leaves the current source and result tab unchanged', async () => {
+    const record = recorder();
+    const azure = new AzureBrowser({
+        authentication: new MicrosoftAuthentication(async () => undefined),
+    });
+    const ui = controller(record, { azure });
+    try {
+        await ui.loadDirectory(FIXTURES);
+        await settle();
+        await ui.handle({ type: 'setTab', tab: 'schema' });
+        const before = snapshot(record);
+        await ui.handle({ type: 'openAzureBrowser', preserveSource: true });
+        assert.equal(snapshot(record).azure.open, true);
+        await ui.handle({
+            type: 'azureBrowserOpenPublicContainer', preserveSource: true, url: 'https://example.test/no', prefix: '',
+        });
+        assert.equal(snapshot(record).azure.errorKind !== null, true);
+        await ui.handle({ type: 'azureBrowserClose' });
+        const after = snapshot(record);
+        assert.equal(after.azure.open, false);
+        for (const key of ['sourceMode', 'sourceLabel', 'locationTitle', 'files', 'selectedFileId', 'activeTab'] as const) {
+            assert.deepEqual(after[key], before[key], key);
+        }
+        assert.equal(record.dialogs.length, 0);
     } finally {
         await ui.dispose();
         cleanup(record);
@@ -1118,11 +1245,13 @@ test('returning from Azure restores the retained folder without a picker', async
         await ui.handle({ type: 'openAzureBrowser' });
         assert.equal(snapshot(record).sourceMode, 'azure');
         assert.equal(snapshot(record).azure.open, true);
+        assert.equal(snapshot(record).hasRetainedLocalSource, true);
 
         await ui.handle({ type: 'activateLocalSource' });
 
         assert.equal(record.dialogs.length, 0);
         assert.equal(snapshot(record).sourceMode, 'local');
+        assert.equal(snapshot(record).hasRetainedLocalSource, false);
         assert.equal(snapshot(record).azure.open, false);
         assert.deepEqual(snapshot(record).files.map((file) => file.id), retainedIds);
         assert.equal(snapshot(record).sourceLabel, retainedLocation);
@@ -1597,6 +1726,49 @@ test('preview row counts are clamped to the allowed range', async () => {
 });
 
 // -- clipboard and export -----------------------------------------------------
+
+test('SQL source fields opt in to generator escaping and leave default SQL unchanged when cleared', async () => {
+    const record = recorder();
+    const ui = controller(record);
+    try {
+        await ui.loadFiles([path.join(FIXTURES, 'sample.csv')]);
+        const baseline = snapshot(record).statements;
+        assert.ok(baseline);
+        const url = "abs://samples@sqlfdtdemo.blob.core.windows.net/test's;[tag]--/sample.csv";
+        const name = "Report's [2026];--";
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: name });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: url });
+        const rendered = snapshot(record).statements;
+        assert.ok(rendered);
+        assert.ok(rendered.openrowset.includes("'Report''s [2026];--'"));
+        assert.ok(rendered.create_external_table.includes("[Report's [2026]];--]"));
+        const visible = rendered.create_table + rendered.openrowset;
+        assert.ok(visible.includes("test''s;[tag]--"));
+        assert.equal(rendered.credential_setup, baseline.credential_setup);
+        await ui.handle({ type: 'copyStatement', kind: 'openrowset' });
+        await ui.handle({ type: 'openStatementInEditor', kind: 'openrowset' });
+        assert.equal(record.clipboard.at(-1), rendered.openrowset);
+        assert.equal(record.untitled.at(-1)?.content, rendered.openrowset);
+        await ui.handle({ type: 'exportAllSql' });
+        const exported = record.saved.at(-1)?.content ?? '';
+        assert.ok(exported.includes("[Report's [2026]];--]"));
+        assert.ok(exported.includes("test''s;[tag]--"));
+        assert.equal(snapshot(record).previewSqlTypes.id, 'INT');
+        assert.match(baseline.create_table, /\[id\]\s+INT\b/i);
+
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: 'line\nbreak' });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: `${url}?query=value` });
+        assert.match(snapshot(record).sqlSource.nameError, /line breaks/);
+        assert.match(snapshot(record).sqlSource.urlError, /query string/);
+        assert.deepEqual(snapshot(record).statements, baseline, 'invalid inputs restore baseline bytes');
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: '' });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: '' });
+        assert.deepEqual(snapshot(record).statements, baseline, 'explicitly cleared fields restore baseline bytes');
+    } finally {
+        await ui.dispose();
+        cleanup(record);
+    }
+});
 
 test('copy and open use the host, not a browser API', async () => {
     const record = recorder();
@@ -2101,7 +2273,7 @@ test('an obsolete file picker cannot replace a newer selected source', async () 
     record.host = { ...record.host, showOpenDialog: async () => picked.promise };
     const ui = controller(record);
     try {
-        const picker = ui.handle({ type: 'openLocalDialog' });
+        const picker = ui.handle({ type: 'openFilesDialog' });
         await ui.loadFiles([second]);
         picked.release([{ path: first, isDirectory: false }]);
         await picker;
@@ -2676,7 +2848,7 @@ test('no snapshot ever contains an absolute filesystem path', async () => {
         record.dialogResult = [{ path: FIXTURES, isDirectory: true }];
         await ui.handle({ type: 'openLocalDialog' });
         await settle();
-        const serialised = JSON.stringify(snapshot(record));
+        const serialised = JSON.stringify({ ...snapshot(record), locationTitle: null });
         assert.ok(!serialised.includes(FIXTURES.replace(/\\/g, '\\\\')), 'no workspace root');
         assert.ok(!serialised.includes(os.homedir().replace(/\\/g, '\\\\')), 'no home directory');
     } finally {
@@ -3146,6 +3318,15 @@ test('export all resolves a folder URL from the common directory of files added 
         assert.match(sql, /folder\/north\/sales\.csv/);
         assert.match(sql, /folder\/south\/sales\.csv/);
         assert.doesNotMatch(sql, /folder\/sales\.csv/);
+
+        await ui.handle({ type: 'setSqlSource', field: 'name', value: 'SharedOverride' });
+        await ui.handle({ type: 'setSqlSource', field: 'url', value: 'abs://data@override.blob.core.windows.net/warehouse' });
+        await ui.handle({ type: 'exportAllSql' });
+        const overridden = record.saved[1].content;
+        assert.match(overridden, /\[SharedOverride\]/);
+        assert.match(overridden, /warehouse\/north\/sales\.csv/);
+        assert.match(overridden, /warehouse\/south\/sales\.csv/);
+        assert.doesNotMatch(overridden, /acct\.blob\.core\.windows\.net/);
     } finally {
         await ui.dispose();
         cleanup(record);

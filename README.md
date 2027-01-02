@@ -16,13 +16,14 @@ unless another platform is selected explicitly.
 
 ## See it in action
 
-![SQL File Detection Tool preview and generated SQL workflow.](media/sql-file-detection-tool-walkthrough-1.1.15.gif)
+![Preview tab showing CSV rows and the SQL types used by the selected target](docs/images/extension-preview.png)
+
+![SQL tab showing syntax colouring, statement notes, and optional source inputs](docs/images/extension-sql.png)
 
 Open the Activity Bar icon, select a supported file or folder, and Preview opens
-automatically. Use the SQL tabs for generated statements. In Storage SQL,
+automatically. Choose a statement in the **SQL** tab. In **Storage setup**,
 paste an `abs://`, `adls://`, or `abfss://` URL and the connector is detected
-automatically. The GIF uses the shipped renderer and can be regenerated with
-`npm run capture:gif`.
+automatically. The screenshots use the shipped renderer.
 
 ## Names and compatibility
 
@@ -586,25 +587,26 @@ Commands and context actions:
 Selecting the **SQL File Detection Tool** container opens the complete interface
 in an editor tab and closes the temporary sidebar. **Preview** is the first and
 default tab, with a persistent source/file navigator and real rows from the
-selected file. Metadata, Schema, focused loading-statement tabs, the guided
-credential/data-source setup, and known storage URLs remain available. Set
+selected file. **Schema** contains file details, **SQL** groups the available
+statements, and **Storage setup** guides credential and data-source setup. Set
 `sqlFileDetectionTool.defaultView` to `sidebar` to keep the interface in the
 Activity Bar instead. There is no loading state to wait through and nothing to install; see
 [Startup and analysis cost](#startup-and-analysis-cost) for the measurements.
 
-**Browse local** accepts one folder or one or more files. Folder selection scans
-the chosen folder and its immediate child folders only. Clicking a listed source
-analyzes it immediately and returns to Preview.
+Choose **Open folder…** to scan a folder or **Open files…** to select one or
+more data files. The pickers start at the last local directory you opened, or
+the first workspace folder on first use. The start screen also offers
+**Use workspace folder** when available and **More sources** for Azure and public
+container URLs. Once a source is loaded, use **Change** to see all source options,
+including **Return to local source** if you previously opened local data.
+Opening the menu or backing out of Azure browsing leaves the current source
+in place. **Source** shows the opened folder, file selection, or Azure location,
+not the file you're previewing; hover over the name or expand **Show full paths**
+in Explorer to see the full location. Selecting a listed file returns to Preview.
+Explorer and editor context menus remain available for analyzing a source.
 
-**Browse local** and **Browse Azure** are mutually exclusive source tabs.
-Switching from Azure to Browse local immediately disconnects the extension's
-Azure browser, clears Azure setup state, and restores the retained local Preview
-without opening another picker. The Explorer shows the current workspace-relative
-file location; use **Choose location** or **Change location** only when selecting
-a different folder or file set. Explorer and editor context menus remain
-available for analyzing a specific source.
-
-**Browse Azure** opens the integrated connection and Storage browser. Its
+**Browse Azure…** opens the integrated Storage browser. Use **Back** to return
+to the source view. In **Signed in**, the
 **Connect to Azure** action explicitly opts into VS Code's built-in Microsoft
 authentication, then lists visible directories (tenants), subscriptions,
 Blob-capable Storage accounts, containers, virtual folders, and files read-only.
@@ -614,16 +616,16 @@ Storage SQL workflow. Selecting it does not download or analyze remote
 bytes. For a CSV, text, JSON, or Parquet file in a container that allows
 anonymous (public) read, **Analyze remote file** explicitly downloads one copy
 (up to 256 MiB, no credentials, redirects refused) into a private temporary
-folder and analyzes it like a local file so Metadata, Schema, and Preview are
+folder and analyzes it like a local file so File details, Schema, and Preview are
 populated; the generated SQL still reads from the storage URL. The copy is
-deleted when you choose another location, switch to Browse local, start another
+deleted when you choose another location, open local files, start another
 remote analysis, or close the panel. Private or authenticated storage is not
 supported by remote analysis yet: download the file and analyze it locally. No
 authentication or network request runs during activation or initial
 rendering. Network access begins only after **Connect to Azure**, an explicit
 public-container submission, or **Analyze remote file**.
 Concurrent Connect actions share one authentication/discovery request. Transient
-ARM failures use bounded retries, and **Refresh** performs a new silent session
+ARM failures use bounded retries, and **Refresh** in the account menu (⋯) performs a new silent session
 check and metadata lookup for the connected account. Successful Azure metadata
 is reused for at most two minutes when the browser is closed and reopened;
 expired metadata refreshes automatically. **Disconnect** clears all browser data
@@ -645,8 +647,9 @@ disabled accounts/subscriptions, firewall/private-endpoint/DNS problems,
 not-found locations, throttling, and timeouts. Error text never includes raw
 service bodies, request URLs, headers, or secrets.
 
-**Open public container**, inside Browse Azure, is a separate, explicit
-no-sign-in mode. Enter a known `https://account.blob.core.windows.net/container`
+**Public container** is the explicit no-sign-in mode in the Azure browser. You
+can also open it directly from the source menu or use **Change container** in
+the account menu. Enter a known `https://account.blob.core.windows.net/container`
 or `abs://container@account.blob.core.windows.net/` location and an optional
 folder prefix. Canonical Azure public-cloud DNS-zone Blob hosts and the reserved
 `$root`/`$web` containers are supported. Listing requires **Container-level**
@@ -659,10 +662,10 @@ Authorization header. Only extension-host metadata listings are permitted,
 with 100 items per page and at most 1,000 displayed per location. Non-Azure
 hosts, credentials, explicit ports, query strings (including SAS), fragments,
 unsafe paths, and redirects are rejected. Input drafts and endpoints are not
-persisted. Close retains the current public selection in memory; reopening
+persisted. Back retains the current public selection in memory; reopening
 uses the same two-minute cache policy, Refresh re-lists without sign-in, and
-Disconnect or Browse local clears the browser. Mode switches cancel stale
-requests. Selecting a public file or folder hands its canonical ABS URL to
+Disconnect or opening a local source clears the browser. Connecting or submitting
+a different public location cancels stale requests. Selecting a public file or folder hands its canonical ABS URL to
 Storage SQL and explicitly selects **Public (no credential)** SQL runtime
 access, rather than retaining a previous managed identity. No remote file
 contents, schema, or row preview are downloaded.
@@ -698,9 +701,18 @@ The editor panel and sidebar share one state store, so they always agree.
 The platform and selected tab are remembered in workspace and global state.
 File contents and credentials are never persisted there.
 
-### Storage SQL
+### Storage setup
 
-The **Storage SQL** tab accepts an `abs://`, `adls://`, or `abfss://`
+The **SQL** tab groups the available statements under a single selector.
+Expand **About this statement** to read the leading comments; **Copy** and
+**Open in editor** always include them. Optionally enter a data source name
+and a storage URL without a query string or fragment. These values apply to
+the statements in **SQL** and **Export all SQL**, and are remembered for the
+current workspace. When exporting several files, use a shared folder or
+container URL to preserve each file's relative path.
+Leave them blank to use the usual placeholders or the active source settings.
+
+The **Storage setup** tab accepts an `abs://`, `adls://`, or `abfss://`
 location, with Azure HTTPS and `s3://` retained for compatibility. The extension
 validates the location, removes query strings and fragments, infers the storage
 service and connector from the URL, and generates credential/data-source SQL even

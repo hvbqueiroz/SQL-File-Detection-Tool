@@ -5,6 +5,7 @@ export class AzureBrowserError extends Error {
         readonly kind: AzureBrowserErrorKind,
         message: string,
         readonly statusCode?: number,
+        readonly code?: 'AuthorizationPermissionMismatch',
     ) {
         super(message);
         this.name = 'AzureBrowserError';
@@ -44,8 +45,11 @@ export function classifyStorageError(
         const code = typeof details?.errorCode === 'string' ? details.errorCode : error.code;
         const cause = isRecord(error.cause) ? error.cause : undefined;
         const transportCode = cause?.code ?? error.code;
-        const failure = (kind: AzureBrowserErrorKind, message: string): AzureBrowserError =>
-            new AzureBrowserError(kind, `${operation}: ${message}`, statusCode);
+        const failure = (
+            kind: AzureBrowserErrorKind,
+            message: string,
+            knownCode?: 'AuthorizationPermissionMismatch',
+        ): AzureBrowserError => new AzureBrowserError(kind, `${operation}: ${message}`, statusCode, knownCode);
 
         if (code === 'AccountIsDisabled') {
             return failure(
@@ -85,6 +89,7 @@ export function classifyStorageError(
                             ? 'on the storage account or a parent scope'
                             : 'on this container, storage account, or a parent scope')
                         + '; Owner and Contributor do not grant blob data access. Allow role changes to propagate, then Retry.',
+                code,
             );
         }
         if (

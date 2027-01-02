@@ -1,12 +1,13 @@
 # Analyze a data file
 
-Choose a local source in either of these ways:
+Choose a local source:
 
-- **Browse local** inside the view, then choose one folder or one or more files.
+- Use **Open folder…** to scan a folder or **Open files…** to select one or more
+  data files. On the start screen, **Use workspace folder** scans an open workspace folder.
 - Right-click a file or folder in the Explorer and choose
   **Analyze with SQL File Detection Tool**.
 
-Choosing a folder checks it and one child level. Selecting any
+Choosing a folder scans it for supported data files. Selecting any
 listed source analyzes it immediately and opens Preview.
 
 | Format | What is read |

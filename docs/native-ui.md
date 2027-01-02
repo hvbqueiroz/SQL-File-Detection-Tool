@@ -211,10 +211,11 @@ pushes a whole frozen snapshot to every attached surface. The sidebar and the
 editor panel are two views of one store, so they cannot diverge, and a surface
 that reconnects gets the current truth rather than a replayed diff.
 
-**Display labels, not paths.** `metadataForDisplay()` replaces `file_path` with
-a workspace-relative label before the metadata reaches a renderer. The real path
-stays host-side in `UiController.rawMetadata`, because `BULK INSERT` genuinely
-needs it. A test scans every snapshot in the controller suite for absolute paths.
+**Display labels and source tooltip.** `metadataForDisplay()` replaces `file_path`
+with a workspace-relative label before metadata reaches a renderer. The untouched
+metadata stays host-side in `UiController.rawMetadata` for `BULK INSERT`. The
+The header's **Source** tooltip shows the full path or paths of the local
+source the user opened. File-list entries still use labels and opaque IDs.
 
 ## Content Security Policy
 
@@ -259,19 +260,22 @@ included in renderer state, logs, URLs, or errors. Disconnect clears only the
 extension's in-memory state, requires another explicit Connect, and does not
 remove the user's Microsoft session from VS Code.
 
-**Browse local** and **Browse Azure** form one source tablist. Browse local
-accepts one folder or one or more files. Selecting it disconnects and closes the
-Azure browser, clears Azure-derived setup, and restores the retained Preview
-without opening the picker. The Explorer renders a safe workspace-relative
-**File location**; **Choose location** or **Change location** opens the picker.
-Selecting an already-listed local file performs the same transition. Explorer
-and editor context menus retain direct source analysis.
+The header shows the selected **Source**, with full paths also available in
+Explorer. Its **Change** menu opens separate folder and file pickers, switches to
+a workspace folder when available, or opens the Azure browser or public URL form.
+Preview's empty state puts the local actions up front and Azure options under
+**More sources**. The pickers start at the last opened local directory or first
+workspace folder. Opening the Azure browser and going **Back** does not change
+the source. Choosing a local source disconnects Azure; choosing a listed file
+changes Preview but not the source location. Explorer and editor context menus
+retain direct source analysis.
 
 Opening **Browse Azure** never performs authentication or an ARM call. The
 browser starts in its signed-out state on each extension activation and begins
-session acquisition only after **Connect to Azure** is selected. The separate
-**Open public container** submission performs anonymous metadata listing without
-acquiring any Microsoft session. While connected,
+session acquisition only after **Connect to Azure** is selected in **Signed in**.
+Submitting a URL in **Public container** performs anonymous metadata listing
+without acquiring any Microsoft session. The account menu (⋯) contains
+**Refresh**, **Disconnect**, and account details. While connected,
 closing and reopening the browser reuses verified metadata for at most two
 minutes; expired metadata and the explicit **Refresh** action perform a new
 silent session check and metadata lookup. Interactive tenant or Storage-scope
@@ -333,17 +337,22 @@ disabled and the host rejects attempts to enumerate containers.
 Container-level public access is required for listing. Blob-level public access
 only permits reading known blobs. Private containers may report 404 instead of
 disclosing their existence. None of these failures silently switches to OAuth,
-and an OAuth failure never downgrades to anonymous browsing.
+and an OAuth failure never downgrades to anonymous browsing. If a signed-in
+blob listing is denied and Azure Resource Manager confirms Container-level
+public access, choose **Browse anonymously (public container)** to list the
+same folder without credentials. With Blob-level access, the browser explains
+that known file URLs can be read but does not offer anonymous listing.
 
 Mode changes immediately cancel requests and invalidate both generations and
 deferred authentication lifecycles. A cancelled silent session lookup cannot
 later launch an interactive consent prompt. Microsoft provider events do not
 replace public browsing. Close retains public metadata in memory for the same
 two-minute cache policy; Refresh and expired-cache reopening re-list anonymously.
-Disconnect and Browse local clear it. Public input drafts and endpoints are
+Disconnect and opening a local source clear it. Public input drafts and endpoints are
 never written to settings or webview persistence.
 
-The header shows **Public container · no sign-in**. Host-only selection metadata
+The **Public container** mode and URL form indicate that no sign-in is used.
+The account menu offers **Change container** after a URL has been opened. Host-only selection metadata
 (`url`, `access`) controls handoff: public file/folder selections produce canonical
 ABS URLs and explicitly select Public SQL runtime access, overriding stale managed
 identity settings. The renderer cannot supply this access identity. Storage SQL

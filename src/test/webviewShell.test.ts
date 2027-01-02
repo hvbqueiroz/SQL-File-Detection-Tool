@@ -34,7 +34,7 @@ test('progressive preview and sampled SQL remain visibly provisional, including 
     assert.match(script, /metadata\.analysis_stage === 'provisional'/);
     assert.match(script, /Template: sampled schema/);
     assert.match(script, /preview\.total_rows_estimated/);
-    assert.match(script, /total unknown/);
+    assert.match(script, /Showing the first/);
     assert.match(script, /provenance\.setAttribute\('role', 'status'\)/);
     const readiness = script.slice(script.indexOf('function storageSetupReadiness()'), script.indexOf('function renderCredentialSetup('));
     assert.ok(readiness.indexOf("analysis_stage === 'provisional'") < readiness.indexOf("title: 'Ready to run'"));
@@ -127,7 +127,9 @@ test('the shell exposes the whole product workflow, not a launcher', () => {
     const html = render();
     for (const action of [
         'activateLocalSource',
-        'openLocalDialog',
+        'openFolderDialog',
+        'openFilesDialog',
+        'useWorkspaceFolder',
         'openAzureBrowser',
         'exportAllSql',
         'openInEditor',
@@ -137,6 +139,7 @@ test('the shell exposes the whole product workflow, not a launcher', () => {
         'azureBrowserConnect',
         'azureBrowserRefresh',
         'azureBrowserRetry',
+        'azureBrowserBrowseAnonymously',
         'azureBrowserDisconnect',
         'azureBrowserClose',
         'azureBrowserLoadMore',
@@ -155,7 +158,7 @@ test('the shell exposes the whole product workflow, not a launcher', () => {
 test('the Azure surface states its read-only browser boundary', () => {
     const html = render();
     assert.doesNotMatch(html, /Azure connection check|id="azure-connection"/);
-    assert.match(html, /data-action="openAzureBrowser">Browse Azure</);
+    assert.match(html, /data-action="openAzureBrowser"[^>]*>Browse Azure…</);
     assert.match(script, /Connect to Azure/);
     assert.match(script, /azureBrowserConnect/);
     assert.match(script, /azureBrowserRefresh/);
@@ -173,16 +176,12 @@ test('the Azure surface states its read-only browser boundary', () => {
     assert.match(script, /Use this remote location in Storage SQL/);
     assert.match(script, /Search subscriptions/);
     assert.match(script, /azure-subscription-search/);
-    const signedOutBranch = script.slice(
-        script.indexOf("if (azure.phase === 'signedOut')"),
-        script.indexOf('const identity =', script.indexOf("if (azure.phase === 'signedOut')")),
-    );
-    assert.match(signedOutBranch, /azureBrowserClose/);
+    assert.match(script, /actionButton\('← Back', 'azureBrowserClose'/);
+    assert.match(script, /'Azure account details and actions'/);
     assert.match(script, /event\.key === 'Escape' && state && state\.azure\.open/);
     assert.match(script, /\['ArrowLeft', 'ArrowRight', 'Home', 'End'\]/);
-    assert.match(script, /button\.tabIndex = active \? 0 : -1/);
-    assert.match(script, /focusSourceTabAfterClose/);
-    assert.match(script, /\[data-source-mode\]\[aria-selected="true"\]/);
+    assert.match(script, /menu\.querySelector\('summary'\)\.focus/);
+    assert.match(script, /azureReturnFocus = clickedMenu\?\.id/);
     assert.match(
         styles,
         /\[hidden\]\s*\{\s*display:\s*none\s*!important/,
@@ -192,12 +191,12 @@ test('the Azure surface states its read-only browser boundary', () => {
 
 test('public browsing is an explicit non-persisted form with no renderer authentication or network access', () => {
     for (const selector of [
-        'showPublicContainer', 'azure-public-container-form', 'azure-public-container-url',
+        'switchAzureView', 'azure-public-container-form', 'azure-public-container-url',
         'azure-public-container-prefix', 'azureBrowserOpenPublicContainer',
     ]) {
         assert.ok(script.includes(selector));
     }
-    assert.match(script, /Public container · no sign-in/);
+    assert.match(script, /'authenticated', 'Signed in'.*'public', 'Public container'/);
     assert.match(script, /Container-level public access is required to list/);
     assert.match(script, /Blob-level access only permits reading known blobs/);
     assert.match(script, /root\.disabled = publicMode/);
@@ -205,7 +204,7 @@ test('public browsing is an explicit non-persisted form with no renderer authent
     assert.match(script, /useFolder\.disabled = azure\.phase !== 'ready'/);
     const persistence = script.slice(script.indexOf('function persistViewState()'), script.indexOf('function acknowledgePendingEdits'));
     assert.doesNotMatch(persistence, /publicContainer|azure-public/);
-    const openForm = script.slice(script.indexOf("if (name === 'showPublicContainer')"), script.indexOf("if (name === 'azureBrowserOpenPublicContainer')"));
+    const openForm = script.slice(script.indexOf('function switchAzureView('), script.indexOf("document.addEventListener('click'"));
     assert.doesNotMatch(openForm, /post\(/);
     assert.match(script, /document\.addEventListener\('submit'/);
     assert.match(script, /maxLength: 2048/);
@@ -224,17 +223,11 @@ test('Preview is primary and Storage SQL exposes readiness and runtime access', 
     assert.match(script, /openDocumentation/);
     assert.match(script, /opens Microsoft Learn externally/);
     assert.match(script, /dataset\.documentation/);
-    assert.match(html, /<span class="toolbar-title">Source<\/span>/);
     assert.match(html, />Explorer</);
-    assert.match(html, /Storage SQL/);
-    assert.match(html, /Select a file, folder, or URL to begin\./);
-    assert.match(
-        script,
-        /if \(!state\.selectedFileId && !\(state\.sourceMode === 'azure' && state\.metadata\)\)[\s\S]*Select a file, folder, or URL to begin\.[\s\S]*Preview rows/,
-    );
+    assert.match(script, /label: 'Storage setup'/);
     assert.doesNotMatch(html, /Appearance|id="appearance"/);
     assert.doesNotMatch(script, /setPreference|density-compact/);
-    assert.match(script, /label: 'EXT TABLE'/);
+    assert.match(script, /label: 'External table'/);
     assert.match(script, /\['Column', 'Source type', 'SQL Type'\]/);
     assert.match(script, /recommendedSqlTypes/);
     assert.match(script, /captureFocus/);
@@ -265,34 +258,66 @@ test('Preview is primary and Storage SQL exposes readiness and runtime access', 
     );
     assert.match(
         script,
-        /renderDocumentationLinks\(container, state\.quickAnalyze\.documentation\)/,
+        /renderDocumentationLinks\(container, \(state\.sqlDocumentation \|\| \{\}\)\[kind\] \|\| \[\]\)/,
     );
 
     const explorer = html.slice(
         html.indexOf('<nav class="file-pane"'),
         html.indexOf('<main class="content"'),
     );
-    assert.match(explorer, /File location/);
-    assert.match(explorer, /id="source-label"/);
-    assert.match(explorer, /data-action="openLocalDialog">Choose location/);
-    assert.doesNotMatch(html, /class="source-actions"/);
+    assert.match(explorer, /Show full paths/);
+    assert.doesNotMatch(explorer, /openFolderDialog|openFilesDialog|Change Azure selection/);
+    assert.doesNotMatch(explorer, /Choose a source to preview/);
 
     const toolbar = html.slice(
         html.indexOf('<div class="toolbar"'),
-        html.indexOf('<div class="option-row">'),
+        html.indexOf('</header>'),
     );
-    assert.match(toolbar, /class="source-tabs" role="tablist"/);
-    assert.equal((toolbar.match(/role="tab"/g) ?? []).length, 2);
-    assert.match(toolbar, /data-source-mode="local"/);
-    assert.match(toolbar, /data-source-mode="azure"/);
-    assert.match(
-        toolbar,
-        /Browse local[\s\S]*Browse Azure[\s\S]*Storage SQL/,
-    );
-    assert.match(toolbar, /data-action="activateLocalSource">Browse local/);
+    assert.match(toolbar, /Source: <span id="source-label"/);
+    assert.match(toolbar, /id="change-source"[\s\S]*>Change<[\s\S]*Target platform[\s\S]*Export all SQL/);
+    assert.deepEqual([...toolbar.matchAll(/data-action="([^"]+)"/g)].map((match) => match[1]), [
+        'activateLocalSource', 'openFolderDialog', 'openFilesDialog', 'useWorkspaceFolder', 'openAzureBrowser',
+        'openPublicSource', 'exportAllSql', 'openInEditor',
+    ]);
+    assert.match(toolbar, /id="return-to-local"[^>]+hidden/);
+    assert.doesNotMatch(toolbar, /role="tab"/);
+    assert.doesNotMatch(toolbar, /Storage SQL|default target|Generate T-SQL/);
     assert.doesNotMatch(toolbar, /Current file|analyzeCurrentFile/);
-    assert.equal((html.match(/data-action="openLocalDialog"/g) ?? []).length, 1);
-    assert.doesNotMatch(html, /openFileDialog|openFolderDialog|analyzeCurrentFile/);
+    assert.doesNotMatch(html, /openLocalDialog|analyzeCurrentFile/);
+});
+
+test('the local start state offers keyboard-reachable source actions on either surface', () => {
+    for (const surface of ['sidebar', 'panel'] as const) {
+        const html = render(surface);
+        const panel = html.slice(html.indexOf('id="panel"'), html.indexOf('</main>'));
+        assert.match(panel, /role="tabpanel"[^>]+aria-labelledby="tab-preview"/);
+        const start = panel.slice(panel.indexOf('id="local-start"'), panel.indexOf('id="panel-results"'));
+        assert.match(start, /Choose a source to preview data and generate SQL\./);
+        assert.deepEqual([...start.matchAll(/data-action="([^"]+)"/g)].map((match) => match[1]), [
+            'openFolderDialog', 'openFilesDialog', 'useWorkspaceFolder', 'openAzureBrowser', 'openPublicSource',
+        ]);
+        assert.match(start, /<summary[^>]*>More sources<[\s\S]*Browse Azure…[\s\S]*Public container URL…/);
+        assert.equal((start.match(/class="btn primary"/g) ?? []).length, 2);
+        assert.match(start, /aria-label="Open folder to analyze"/);
+        assert.match(start, /aria-label="Open files to analyze"/);
+        assert.match(start, /aria-label="Use workspace folder as the source"/);
+    }
+    assert.match(script, /byId\('start-workspace-folder'\)\.hidden = !state\.hasWorkspaceFolder/);
+    assert.match(script, /sourceLabel\.title = .*state\.locationTitle/);
+    assert.match(render(), /<summary>Show full paths<\/summary>/);
+    assert.match(styles, /:focus-visible\s*\{[^}]*--vscode-focusBorder/);
+});
+
+test('result tabs consolidate legacy states and bind SQL actions to the selected kind', () => {
+    assert.match(script, /id: 'preview'[\s\S]+id: 'schema'[\s\S]+id: 'sql'[\s\S]+id: 'credential_setup'/);
+    assert.match(script, /tab === 'metadata' \|\| tab === 'schema'/);
+    assert.match(script, /element\('summary', null, 'File details'\)/);
+    assert.match(script, /element\('summary', null, 'About this statement'\)/);
+    assert.match(script, /element\('span', 'sql-token-' \+ type, match\[0\]\)/);
+    assert.match(script, /const kind = block \? block\.dataset\.kind/);
+    assert.match(script, /Detected type: /);
+    assert.match(script, /'Showing the first '/);
+    assert.doesNotMatch(script, /of more rows/);
 });
 
 test('the shell has no trace of the removed server flow', () => {
@@ -318,7 +343,7 @@ test('accessibility landmarks and live regions are present', () => {
     assert.match(html, /class="skip-link"/);
     assert.match(html, /role="status"[^>]*aria-live="polite"/);
     assert.match(html, /id="error" class="error" role="alert"/);
-    assert.match(html, /role="toolbar"/);
+    assert.match(html, /<header class="app-header"[^>]+aria-label="SQL File Detection Tool"/);
     assert.match(html, /role="tablist"/);
     assert.match(html, /role="tabpanel"/);
     assert.match(html, /role="tree"/);
@@ -417,14 +442,14 @@ test('the explorer gives the filename its own readable row', () => {
     assert.match(script, /name\.title = file\.label/);
 });
 
-test('the sidebar bounds its Explorer so result tabs stay in the first viewport', () => {
+test('the sidebar bounds and scrolls its Explorer without clipping actions', () => {
     assert.match(
         styles,
         /body\.surface-sidebar \.layout\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*visible/s,
     );
     assert.match(
         styles,
-        /body\.surface-sidebar \.file-pane\s*\{[^}]*min-height:\s*0[^}]*max-height:\s*min\(34vh, 320px\)/s,
+        /body\.surface-sidebar \.file-pane\s*\{[^}]*min-height:\s*0[^}]*max-height:\s*min\(34vh, 320px\)[^}]*overflow-y:\s*auto/s,
     );
     assert.match(
         styles,
@@ -440,7 +465,8 @@ test('the explorer offers a filter that narrows the listing', () => {
     assert.match(script, /fileFilter/);
     assert.match(script, /collapsedFolders:\s*Array\.from/);
     assert.match(script, /persistViewState\(\)/);
-    assert.match(script, /No files match this filter/);
+    assert.match(html, /No files match this filter/);
+    assert.match(script, /byId\('file-empty'\)\.hidden = state\.files\.length === 0 \|\| matches\.length > 0/);
 });
 
 test('the renderer keeps the keyboard workflow', () => {

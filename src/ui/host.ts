@@ -18,6 +18,8 @@ export interface OpenDialogOptions {
     readonly folders: boolean;
     readonly many: boolean;
     readonly title: string;
+    readonly defaultPath?: string;
+    readonly extensions?: readonly string[];
 }
 
 export interface OpenDialogSelection {
@@ -34,6 +36,7 @@ export interface UiHost {
     showOpenDialog(
         options: OpenDialogOptions,
     ): Promise<readonly OpenDialogSelection[] | undefined>;
+    pickWorkspaceFolder(folders: readonly string[]): Promise<string | undefined>;
 
     copyToClipboard(text: string): Promise<void>;
     openUntitledDocument(content: string, languageId: string): Promise<void>;
@@ -47,8 +50,8 @@ export interface UiHost {
     log(message: string): void;
 
     /** Persisted, non-sensitive preferences. */
-    getPreference<T>(key: string, fallback: T): T;
-    setPreference(key: string, value: unknown): Promise<void>;
+    getPreference<T>(key: string, fallback: T, scope?: 'workspace'): T;
+    setPreference(key: string, value: unknown, scope?: 'workspace'): Promise<void>;
 
     /** Reveal the wider editor panel. */
     openPanel(): Promise<void>;

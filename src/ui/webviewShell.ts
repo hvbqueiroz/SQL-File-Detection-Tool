@@ -62,32 +62,31 @@ export function buildWebviewHtml(options: ShellOptions): string {
 <body class="surface-${surface}" data-surface="${surface}">
   <a class="skip-link" href="#main">Skip to content</a>
 
-  <header class="app-header">
-    <div class="title-row">
-      <div class="title-copy">
-        <h1 id="app-title">SQL File Detection Tool</h1>
-        <p>Preview files &bull; Generate T-SQL &bull; Understand metadata</p>
+  <header class="app-header" id="app-title" aria-label="SQL File Detection Tool">
+    <div class="toolbar">
+      <div class="source-line">
+        <span>Source: <span id="source-label">None</span></span>
+        <details class="action-menu" id="change-source" hidden>
+          <summary class="btn">Change</summary>
+          <div class="action-menu-items">
+            <button type="button" class="btn" id="return-to-local" data-action="activateLocalSource" hidden>Return to local source</button>
+            <button type="button" class="btn" data-action="openFolderDialog">Open folder…</button>
+            <button type="button" class="btn" data-action="openFilesDialog">Open files…</button>
+            <button type="button" class="btn" id="change-workspace-folder" data-action="useWorkspaceFolder" hidden>Use workspace folder</button>
+            <button type="button" class="btn" data-action="openAzureBrowser">Browse Azure…</button>
+            <button type="button" class="btn" data-action="openPublicSource">Open public container URL…</button>
+          </div>
+        </details>
       </div>
-      <span class="version" id="app-version"></span>
-    </div>
-    <div class="toolbar" aria-label="Sources and file actions">
-      <span class="toolbar-title">Source</span>
-      <div class="source-tabs" role="tablist" aria-label="Source browser">
-        <button type="button" class="btn source-tab" role="tab" aria-selected="false" data-source-mode="local" data-action="activateLocalSource">Browse local</button>
-        <button type="button" class="btn source-tab" role="tab" aria-selected="false" data-source-mode="azure" data-action="openAzureBrowser">Browse Azure</button>
-      </div>
-      <div class="toolbar-actions" role="toolbar" aria-label="File actions">
-        <button type="button" class="btn" data-source-tab="credential_setup">Storage SQL</button>
+      <div class="toolbar-actions">
+        <label class="platform-control">
+          Target platform
+          <select id="platform" title="SQL platform used for generated statements"></select>
+        </label>
         <button type="button" class="btn" data-action="exportAllSql">Export all SQL</button>
         <button type="button" class="btn panel-only" data-action="openInEditor">Open in editor</button>
+        <span class="version" id="app-version"></span>
       </div>
-    </div>
-    <div class="option-row">
-      <label class="field">
-        <span>Target platform</span>
-        <select id="platform" aria-describedby="platform-help"></select>
-      </label>
-      <p id="platform-help" class="help">Azure SQL Database is the default target.</p>
     </div>
   </header>
 
@@ -105,22 +104,40 @@ export function buildWebviewHtml(options: ShellOptions): string {
     <nav class="file-pane" aria-labelledby="file-pane-title">
       <div class="explorer-heading">
         <h2 id="file-pane-title">Explorer</h2>
-        <div class="source-location-row">
-          <span class="source-location-label">File location</span>
-          <p class="source" id="source-label"></p>
-          <button type="button" class="btn subtle" id="change-source-location" data-action="openLocalDialog">Choose location</button>
-        </div>
+        <details class="source-paths" id="source-paths" hidden>
+          <summary>Show full paths</summary>
+          <p class="source" id="source-path-text"></p>
+        </details>
       </div>
       <div class="file-filter-row" id="file-filter-row" hidden>
         <input type="search" id="file-filter" class="file-filter" placeholder="Filter files" aria-label="Filter files by name, folder or format" autocomplete="off" spellcheck="false">
       </div>
       <ul class="file-list" id="file-list" role="tree" aria-labelledby="file-pane-title" tabindex="0"></ul>
-      <p class="empty" id="file-empty">Select a file, folder, or URL to begin.</p>
+      <p class="empty" id="file-empty" hidden>No files match this filter.</p>
     </nav>
 
     <main class="content" id="main" tabindex="-1">
       <div class="tabs" role="tablist" aria-label="Result sections" id="tablist"></div>
-      <section class="panel" id="panel" role="tabpanel" tabindex="0" aria-labelledby="tablist"></section>
+      <section class="panel" id="panel" role="tabpanel" tabindex="0" aria-labelledby="tab-preview">
+        <div class="start-state" id="local-start" hidden>
+          <p class="empty">Choose a source to preview data and generate SQL.</p>
+          <div class="start-actions">
+            <button type="button" class="btn primary" id="start-open-folder" data-action="openFolderDialog" aria-label="Open folder to analyze">Open folder…</button>
+            <button type="button" class="btn primary" id="start-open-files" data-action="openFilesDialog" aria-label="Open files to analyze">Open files…</button>
+          </div>
+          <div class="start-actions">
+            <button type="button" class="btn" id="start-workspace-folder" data-action="useWorkspaceFolder" aria-label="Use workspace folder as the source" hidden>Use workspace folder</button>
+            <details class="action-menu" id="more-sources">
+              <summary class="btn subtle">More sources</summary>
+              <div class="action-menu-items">
+                <button type="button" class="btn" data-action="openAzureBrowser">Browse Azure…</button>
+                <button type="button" class="btn" data-action="openPublicSource">Public container URL…</button>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div id="panel-results"></div>
+      </section>
     </main>
   </div>
 
