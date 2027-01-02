@@ -126,6 +126,7 @@ test('Azure browser actions accept only bounded opaque selections', () => {
         'azureBrowserDisconnect',
         'azureBrowserClose',
         'azureBrowserRetry',
+        'azureBrowserBrowseAnonymously',
         'azureBrowserLoadMore',
         'azureBrowserUseSelectedFile',
         'azureBrowserUseCurrentFolder',

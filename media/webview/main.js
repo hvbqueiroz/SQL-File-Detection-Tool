@@ -876,15 +876,24 @@
             } else if (azure.errorKind === 'notFound') {
                 title = 'Storage location not found or not visible';
             }
-            browsePane.appendChild(
-                azureStateCard(
-                    title,
-                    azure.message || 'Retry the request or choose another account.',
-                    azure.errorKind === 'accountDisabled' ? null
-                        : storageConsent ? 'Authorize storage access' : 'Retry',
-                    azure.errorKind === 'accountDisabled' ? null : 'azureBrowserRetry',
-                ),
+            const publicAccess = !publicMode && azure.errorKind === 'dataAccess'
+                ? azure.containerPublicAccess : null;
+            const card = azureStateCard(
+                title,
+                azure.message || 'Retry the request or choose another account.',
             );
+            if (publicAccess === 'Container') {
+                card.appendChild(element('p', null,
+                    'This container allows anonymous access. Your account can manage the storage account but has no data role (Storage Blob Data Reader).'));
+                card.appendChild(actionButton('Browse anonymously (public container)', 'azureBrowserBrowseAnonymously', 'btn primary'));
+            } else if (publicAccess === 'Blob') {
+                card.appendChild(element('p', null, 'Files are publicly readable by URL, but cannot be listed anonymously.'));
+            }
+            if (azure.errorKind !== 'accountDisabled') {
+                card.appendChild(actionButton(storageConsent ? 'Authorize storage access' : 'Retry',
+                    'azureBrowserRetry', publicAccess === 'Container' ? 'btn' : 'btn primary'));
+            }
+            browsePane.appendChild(card);
             layout.appendChild(browsePane);
             browser.appendChild(layout);
             return;
@@ -2550,6 +2559,12 @@
         if (name === 'azureBrowserOpenPublicContainer') {
             event.preventDefault();
             submitPublicContainer();
+            return;
+        }
+        if (name === 'azureBrowserBrowseAnonymously') {
+            azureView = null;
+            publicContainerFormOpen = false;
+            post({ type: name });
             return;
         }
         if (['azureBrowserClose', 'azureBrowserDisconnect', 'azureBrowserConnect', 'activateLocalSource'].includes(name)) {

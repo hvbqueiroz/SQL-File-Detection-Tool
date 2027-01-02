@@ -616,6 +616,8 @@ export class UiController {
             }
             case 'azureBrowserRetry':
                 return this.runAzure(() => this.requireAzure().retry());
+            case 'azureBrowserBrowseAnonymously':
+                return this.runAzure(() => this.requireAzure().browseAnonymously());
             case 'azureBrowserSelectTenant':
                 return this.runAzure(() =>
                     this.requireAzure().selectTenant(request.tenantId),

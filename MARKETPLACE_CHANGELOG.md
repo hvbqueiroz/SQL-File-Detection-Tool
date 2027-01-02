@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 1.1.31
+
+### Fixed
+
+- When signed-in Azure browsing is denied, choose **Browse anonymously
+  (public container)** if Azure confirms that the container allows public
+  listing. The browser never switches to anonymous access on its own.
+
 ## 1.1.30
 
 ### Changed

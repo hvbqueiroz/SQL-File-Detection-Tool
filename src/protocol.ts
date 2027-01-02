@@ -133,6 +133,7 @@ export type WebviewRequest =
     | (Base & { readonly type: 'azureBrowserDisconnect' })
     | (Base & { readonly type: 'azureBrowserClose' })
     | (Base & { readonly type: 'azureBrowserRetry' })
+    | (Base & { readonly type: 'azureBrowserBrowseAnonymously' })
     | (Base & { readonly type: 'azureBrowserLoadMore' })
     | (Base & { readonly type: 'azureBrowserUseSelectedFile' })
     | (Base & { readonly type: 'azureBrowserUseCurrentFolder' })
@@ -462,6 +463,7 @@ const BUILDERS: Record<string, Builder> = {
     azureBrowserDisconnect: () => ({ type: 'azureBrowserDisconnect' }),
     azureBrowserClose: () => ({ type: 'azureBrowserClose' }),
     azureBrowserRetry: () => ({ type: 'azureBrowserRetry' }),
+    azureBrowserBrowseAnonymously: () => ({ type: 'azureBrowserBrowseAnonymously' }),
     azureBrowserLoadMore: () => ({ type: 'azureBrowserLoadMore' }),
     azureBrowserUseSelectedFile: () => ({ type: 'azureBrowserUseSelectedFile' }),
     azureBrowserUseCurrentFolder: () => ({ type: 'azureBrowserUseCurrentFolder' }),

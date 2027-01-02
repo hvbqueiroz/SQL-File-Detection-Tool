@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [1.1.31] - 2027-01-01
+
+### Fixed
+
+- Offer explicit anonymous browsing at the same folder when signed-in blob
+  listing is denied and Azure Resource Manager confirms public listing is
+  enabled. Blob-level public access is explained without attempting a listing.
+
 ## [1.1.30] - 2026-12-30
 
 ### Changed

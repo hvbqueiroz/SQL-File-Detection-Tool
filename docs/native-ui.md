@@ -337,7 +337,11 @@ disabled and the host rejects attempts to enumerate containers.
 Container-level public access is required for listing. Blob-level public access
 only permits reading known blobs. Private containers may report 404 instead of
 disclosing their existence. None of these failures silently switches to OAuth,
-and an OAuth failure never downgrades to anonymous browsing.
+and an OAuth failure never downgrades to anonymous browsing. If a signed-in
+blob listing is denied and Azure Resource Manager confirms Container-level
+public access, choose **Browse anonymously (public container)** to list the
+same folder without credentials. With Blob-level access, the browser explains
+that known file URLs can be read but does not offer anonymous listing.
 
 Mode changes immediately cancel requests and invalidate both generations and
 deferred authentication lifecycles. A cancelled silent session lookup cannot

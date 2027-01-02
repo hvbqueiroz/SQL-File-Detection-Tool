@@ -139,6 +139,7 @@ test('the shell exposes the whole product workflow, not a launcher', () => {
         'azureBrowserConnect',
         'azureBrowserRefresh',
         'azureBrowserRetry',
+        'azureBrowserBrowseAnonymously',
         'azureBrowserDisconnect',
         'azureBrowserClose',
         'azureBrowserLoadMore',

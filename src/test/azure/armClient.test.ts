@@ -54,6 +54,32 @@ test('management URLs allow only HTTPS management.azure.com', () => {
     );
 });
 
+test('reads container public access with a GET to the specific ARM container resource', async () => {
+    const subscription = '11111111-1111-1111-1111-111111111111';
+    const signal = new AbortController().signal;
+    const account = { resourceGroup: 'rg.data (test)', name: 'lake001' };
+    let publicAccess: string | undefined;
+    let calls = 0;
+    const client = new ArmClient(async (url, init) => {
+        calls += 1;
+        assert.equal(url, 'https://management.azure.com/subscriptions/' + subscription
+            + '/resourceGroups/rg.data%20(test)/providers/Microsoft.Storage/storageAccounts/lake001'
+            + '/blobServices/default/containers/datasets?api-version=2023-05-01');
+        assert.equal(init.method, 'GET');
+        assert.equal(init.redirect, 'error');
+        assert.equal(init.headers.Authorization, 'Bearer arm-token');
+        return response(200, { properties: { publicAccess } });
+    });
+    for (const value of ['Container', 'Blob', 'None', undefined]) {
+        publicAccess = value;
+        assert.equal(await client.getContainerPublicAccess('arm-token', subscription, account, 'datasets', signal),
+            value === 'Container' || value === 'Blob' ? value : null);
+    }
+    await assert.rejects(client.getContainerPublicAccess('arm-token', subscription,
+        { ...account, resourceGroup: '..' }, 'datasets', signal), /invalid/);
+    assert.equal(calls, 4);
+});
+
 test('ARM rejects redirects and retries only bounded transient failures', async () => {
     const delays: number[] = [];
     let calls = 0;

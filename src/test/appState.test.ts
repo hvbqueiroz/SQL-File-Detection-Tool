@@ -78,6 +78,7 @@ test('the initial snapshot is frozen and carries no file state', () => {
         selectedEntryId: null,
         hasMore: false,
         errorKind: null,
+        containerPublicAccess: null,
         message: null,
     });
     assert.ok(state.platforms.some((entry) => entry.id === 'azure_sql_db'));

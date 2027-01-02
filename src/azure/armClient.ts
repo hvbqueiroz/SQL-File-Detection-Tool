@@ -1,6 +1,6 @@
 import { AzureBrowserError } from './errors';
-import { azurePublicStorageAccountName } from './locations';
-import type { AzureStorageAccount, AzureSubscription, AzureTenant } from './types';
+import { azurePublicStorageAccountName, validContainerName } from './locations';
+import type { AzureContainerPublicAccess, AzureStorageAccount, AzureSubscription, AzureTenant } from './types';
 
 export const ARM_HOST = 'management.azure.com';
 export const ARM_TENANTS_API_VERSION = '2022-12-01';
@@ -125,14 +125,17 @@ export function validateManagementUrl(value: string, expectedPath?: string): str
     ]);
     const storageAccounts =
         /^\/subscriptions\/[0-9a-f-]{36}\/providers\/Microsoft\.Storage\/storageAccounts$/i;
+    const containerResource =
+        /^\/subscriptions\/[0-9a-f-]{36}\/resourceGroups\/[^/]+\/providers\/Microsoft\.Storage\/storageAccounts\/[a-z0-9]{3,24}\/blobServices\/default\/containers\/[^/]+$/i;
+    const isContainer = containerResource.test(parsed.pathname);
     const requiredVersion =
         versionByPath.get(parsed.pathname)
         ?? (
-            storageAccounts.test(parsed.pathname)
+            storageAccounts.test(parsed.pathname) || isContainer
                 ? ARM_STORAGE_ACCOUNTS_API_VERSION
                 : undefined
         );
-    const allowedParameters = new Set(['api-version', '$skiptoken']);
+    const allowedParameters = new Set(isContainer ? ['api-version'] : ['api-version', '$skiptoken']);
     if (
         parsed.protocol !== 'https:'
         || parsed.hostname !== ARM_HOST
@@ -291,6 +294,31 @@ export class ArmClient {
             },
             signal,
         );
+    }
+
+    async getContainerPublicAccess(
+        accessToken: string,
+        subscriptionId: string,
+        account: Pick<AzureStorageAccount, 'resourceGroup' | 'name'>,
+        container: string,
+        signal?: AbortSignal,
+    ): Promise<AzureContainerPublicAccess | null> {
+        if (
+            !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(subscriptionId)
+            || !account.resourceGroup || account.resourceGroup === '.' || account.resourceGroup === '..'
+            || /[/\\]/.test(account.resourceGroup)
+            || !/^[a-z0-9]{3,24}$/.test(account.name)
+            || !validContainerName(container)
+        ) {
+            throw new AzureBrowserError('invalidResponse', 'The selected Azure container resource identifier is invalid.');
+        }
+        const url = `https://${ARM_HOST}/subscriptions/${subscriptionId}`
+            + `/resourceGroups/${encodeURIComponent(account.resourceGroup)}`
+            + `/providers/Microsoft.Storage/storageAccounts/${account.name}/blobServices/default`
+            + `/containers/${encodeURIComponent(container)}?api-version=${ARM_STORAGE_ACCOUNTS_API_VERSION}`;
+        const body = await this.request(url, accessToken, signal);
+        const access = isRecord(body.properties) ? body.properties.publicAccess : undefined;
+        return access === 'Container' || access === 'Blob' ? access : null;
     }
 
     private async listPaged<T>(
