@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [1.1.32] - 2027-01-01
+
+### Documentation
+
+- Refreshed the Marketplace walkthrough and README screenshots for the
+  current folder picker, typed Preview, target selector, and SQL tab.
+
 ## [1.1.31] - 2027-01-01
 
 ### Fixed

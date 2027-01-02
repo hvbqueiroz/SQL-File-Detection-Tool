@@ -15,7 +15,7 @@ Preview data files and generate platform-aware T-SQL without leaving VS Code.
 **Topics:** ETL · Data Engineering · Bulk Loading · Data Virtualization ·
 PolyBase
 
-![SQL File Detection Tool workflow](media/sql-file-detection-tool-walkthrough-1.1.15.gif)
+![Open a folder, preview SQL types, change the target platform, and read generated T-SQL](media/sql-file-detection-tool-walkthrough-1.1.32.gif)
 
 ## What it does
 

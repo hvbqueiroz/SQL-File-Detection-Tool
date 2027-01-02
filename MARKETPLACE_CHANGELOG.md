@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 1.1.32
+
+### Documentation
+
+- Refreshed the walkthrough to show folder selection, typed previews,
+  platform switching, and readable SQL.
+
 ## 1.1.31
 
 ### Fixed
